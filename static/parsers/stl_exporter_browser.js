@@ -1,0 +1,405 @@
+/**
+ * 100% Client-Side Binary STL, OBJ, Split Turret+Hull ZIP, and 6-Part Bausatz ZIP Exporter.
+ * Runs directly inside the browser (including GitHub Pages!) with zero backend required.
+ */
+
+import * as THREE from 'three';
+import * as fflate from 'fflate';
+
+const LEFT_RE = /(_l(_\d+|$)|_l_0|_l_drive|_l_back|_l_front|_l_idler|track_l)/i;
+const RIGHT_RE = /(_r(_\d+|$)|_r_0|_r_drive|_r_back|_r_front|_r_idler|track_r)/i;
+const ACCESSORY_RE = /(hatch|decor|mg_|antenna|lantern|lamp|optic|sight|smoke|grenade|cable|tool|box|bag|barrel_a|water|spare|flag)/i;
+const MAIN_GUN_RE = /(bone_gun|gun_barrel|gun_mask|mantlet|cannon|barrel_\d|gun_\d)/i;
+
+function classifyKitGroup(name, entry, verts) {
+  const low = name.toLowerCase();
+  if (entry.category === 'track' || entry.category === 'wheel' || low.includes('suspension') || low.includes('track') || low.includes('wheel')) {
+    if (LEFT_RE.test(low)) return 'laufwerk_links';
+    if (RIGHT_RE.test(low)) return 'laufwerk_rechts';
+    let zSum = 0, cnt = 0;
+    for (let i = 2; i < verts.length; i += 3) { zSum += verts[i]; cnt++; }
+    return (cnt && zSum / cnt >= 0) ? 'laufwerk_links' : 'laufwerk_rechts';
+  }
+  if ((ACCESSORY_RE.test(low) || entry.category === 'decor' || entry.category === 'optic') && !MAIN_GUN_RE.test(low)) {
+    return 'zubehoer';
+  }
+  if (entry.category === 'gun' || MAIN_GUN_RE.test(low)) return 'kanone';
+  if (entry.inTurret || entry.category === 'turret' || low.includes('turret')) return 'turm';
+  return 'wanne';
+}
+
+function extractWorldTriangles(partEntries, hiddenParts, filterFn = null) {
+  const groups = [];
+  const vA = new THREE.Vector3();
+  const vB = new THREE.Vector3();
+  const vC = new THREE.Vector3();
+
+  for (const [name, entry] of partEntries.entries()) {
+    if (hiddenParts.has(name)) continue;
+    if (filterFn && !filterFn(entry)) continue;
+
+    const mesh = entry.mesh;
+    const geom = mesh.geometry;
+    const pos = geom.getAttribute('position');
+    if (!pos || pos.count === 0) continue;
+
+    mesh.updateMatrixWorld(true);
+    const mat = mesh.matrixWorld;
+    const idx = geom.getIndex();
+    const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+    if (triCount === 0) continue;
+
+    const verts = new Float32Array(triCount * 9);
+    let out = 0;
+    for (let t = 0; t < triCount; t++) {
+      const i0 = idx ? idx.getX(t * 3) : t * 3;
+      const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+
+      vA.fromBufferAttribute(pos, i0).applyMatrix4(mat);
+      vB.fromBufferAttribute(pos, i1).applyMatrix4(mat);
+      vC.fromBufferAttribute(pos, i2).applyMatrix4(mat);
+
+      verts[out++] = vA.x; verts[out++] = vA.y; verts[out++] = vA.z;
+      verts[out++] = vB.x; verts[out++] = vB.y; verts[out++] = vB.z;
+      verts[out++] = vC.x; verts[out++] = vC.y; verts[out++] = vC.z;
+    }
+    groups.push({ name, entry, verts, triCount });
+  }
+  return groups;
+}
+
+function computeBounds(groups) {
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const g of groups) {
+    const v = g.verts;
+    for (let i = 0; i < v.length; i += 3) {
+      const x = v[i], y = v[i + 1], z = v[i + 2];
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    }
+  }
+  return { minX, minY, minZ, maxX, maxY, maxZ };
+}
+
+/**
+ * Weld seams, orient every connected shell outward and, when thicknessMm > 0,
+ * give open single-sided shells a real wall thickness (closed shells stay as they are).
+ * Input and output are triangle soups (9 floats per triangle).
+ */
+export function preparePrintMesh(soup, thicknessMm = 0) {
+  const triCount = Math.floor(soup.length / 9);
+  if (!triCount) return soup;
+
+  // 1. Weld vertices on a 0.001 mm grid
+  const keyOf = new Map();
+  const vx = [];
+  const tri = new Int32Array(triCount * 3);
+  for (let i = 0; i < triCount * 3; i++) {
+    const x = soup[i * 3], y = soup[i * 3 + 1], z = soup[i * 3 + 2];
+    const k = `${Math.round(x * 1000)},${Math.round(y * 1000)},${Math.round(z * 1000)}`;
+    let id = keyOf.get(k);
+    if (id === undefined) { id = vx.length / 3; keyOf.set(k, id); vx.push(x, y, z); }
+    tri[i] = id;
+  }
+  const nV = vx.length / 3;
+  const faces = [];
+  const seen = new Set();
+  for (let t = 0; t < triCount; t++) {
+    const a = tri[t * 3], b = tri[t * 3 + 1], c = tri[t * 3 + 2];
+    if (a === b || b === c || a === c) continue;
+    // Double-sided sheets come as the same triangle twice: keep one copy
+    const s = [a, b, c].sort((p, q) => p - q).join(',');
+    if (seen.has(s)) continue;
+    seen.add(s);
+    faces.push(a, b, c);
+  }
+  const nF = faces.length / 3;
+  if (!nF) return new Float32Array(0);
+
+  // 2. Connected shells (union-find)
+  const parent = new Int32Array(nV);
+  for (let i = 0; i < nV; i++) parent[i] = i;
+  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  for (let f = 0; f < nF; f++) {
+    const r0 = find(faces[f * 3]);
+    for (let k = 1; k < 3; k++) { const r = find(faces[f * 3 + k]); if (r !== r0) parent[r] = r0; }
+  }
+  const lab = new Int32Array(nV);
+  for (let i = 0; i < nV; i++) lab[i] = find(i);
+
+  // 3. Orient each shell outward (signed volume around the shell centroid)
+  const cen = new Float64Array(nV * 3), cnt = new Float64Array(nV);
+  for (let i = 0; i < nV; i++) { const l = lab[i]; cen[l * 3] += vx[i * 3]; cen[l * 3 + 1] += vx[i * 3 + 1]; cen[l * 3 + 2] += vx[i * 3 + 2]; cnt[l]++; }
+  for (let l = 0; l < nV; l++) if (cnt[l]) { cen[l * 3] /= cnt[l]; cen[l * 3 + 1] /= cnt[l]; cen[l * 3 + 2] /= cnt[l]; }
+  const vol = new Float64Array(nV);
+  for (let f = 0; f < nF; f++) {
+    const l = lab[faces[f * 3]];
+    const cx = cen[l * 3], cy = cen[l * 3 + 1], cz = cen[l * 3 + 2];
+    const a = faces[f * 3] * 3, b = faces[f * 3 + 1] * 3, c = faces[f * 3 + 2] * 3;
+    const ax = vx[a] - cx, ay = vx[a + 1] - cy, az = vx[a + 2] - cz;
+    const bx = vx[b] - cx, by = vx[b + 1] - cy, bz = vx[b + 2] - cz;
+    const qx = vx[c] - cx, qy = vx[c + 1] - cy, qz = vx[c + 2] - cz;
+    vol[l] += ax * (by * qz - bz * qy) - ay * (bx * qz - bz * qx) + az * (bx * qy - by * qx);
+  }
+  for (let f = 0; f < nF; f++) {
+    if (vol[lab[faces[f * 3]]] < 0) { const t = faces[f * 3 + 1]; faces[f * 3 + 1] = faces[f * 3 + 2]; faces[f * 3 + 2] = t; }
+  }
+
+  const outF = faces.slice();
+  const outV = vx.slice();
+  if (thicknessMm > 0.05) {
+    // 4. Open border edges (used by exactly one triangle)
+    const edgeCount = new Map();
+    const ek = (a, b) => (a < b ? a * nV + b : b * nV + a);
+    for (let f = 0; f < nF; f++) {
+      for (let k = 0; k < 3; k++) {
+        const key = ek(faces[f * 3 + k], faces[f * 3 + (k + 1) % 3]);
+        edgeCount.set(key, (edgeCount.get(key) || 0) + 1);
+      }
+    }
+    const border = [];
+    const openShell = new Uint8Array(nV);
+    for (let f = 0; f < nF; f++) {
+      for (let k = 0; k < 3; k++) {
+        const a = faces[f * 3 + k], b = faces[f * 3 + (k + 1) % 3];
+        if (edgeCount.get(ek(a, b)) === 1) { border.push(a, b); openShell[lab[a]] = 1; }
+      }
+    }
+    if (border.length) {
+      const vn = new Float64Array(nV * 3);
+      const openFaces = [];
+      for (let f = 0; f < nF; f++) {
+        if (!openShell[lab[faces[f * 3]]]) continue;
+        const a = faces[f * 3], b = faces[f * 3 + 1], c = faces[f * 3 + 2];
+        openFaces.push(a, b, c);
+        const e1x = vx[b * 3] - vx[a * 3], e1y = vx[b * 3 + 1] - vx[a * 3 + 1], e1z = vx[b * 3 + 2] - vx[a * 3 + 2];
+        const e2x = vx[c * 3] - vx[a * 3], e2y = vx[c * 3 + 1] - vx[a * 3 + 1], e2z = vx[c * 3 + 2] - vx[a * 3 + 2];
+        const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+        for (const v of [a, b, c]) { vn[v * 3] += nx; vn[v * 3 + 1] += ny; vn[v * 3 + 2] += nz; }
+      }
+      // Tiny shells get at most a fifth of their own size, so they are not turned inside out
+      const lo = new Float64Array(nV * 3).fill(Infinity), hi = new Float64Array(nV * 3).fill(-Infinity);
+      for (let i = 0; i < nV; i++) {
+        const l = lab[i];
+        for (let k = 0; k < 3; k++) {
+          const v = vx[i * 3 + k];
+          if (v < lo[l * 3 + k]) lo[l * 3 + k] = v;
+          if (v > hi[l * 3 + k]) hi[l * 3 + k] = v;
+        }
+      }
+      for (let i = 0; i < nV; i++) {
+        const l = lab[i];
+        const size = Math.hypot(hi[l * 3] - lo[l * 3], hi[l * 3 + 1] - lo[l * 3 + 1], hi[l * 3 + 2] - lo[l * 3 + 2]);
+        const t = Math.min(thicknessMm, 0.2 * size);
+        const len = Math.hypot(vn[i * 3], vn[i * 3 + 1], vn[i * 3 + 2]) || 1;
+        outV.push(vx[i * 3] - (vn[i * 3] / len) * t, vx[i * 3 + 1] - (vn[i * 3 + 1] / len) * t, vx[i * 3 + 2] - (vn[i * 3 + 2] / len) * t);
+      }
+      for (let f = 0; f < openFaces.length; f += 3) outF.push(openFaces[f] + nV, openFaces[f + 2] + nV, openFaces[f + 1] + nV);
+      for (let e = 0; e < border.length; e += 2) {
+        const a = border[e], b = border[e + 1];
+        outF.push(a, a + nV, b, b, a + nV, b + nV);
+      }
+    }
+  }
+
+  const res = new Float32Array(outF.length * 3);
+  for (let i = 0; i < outF.length; i++) {
+    const v = outF[i] * 3;
+    res[i * 3] = outV[v]; res[i * 3 + 1] = outV[v + 1]; res[i * 3 + 2] = outV[v + 2];
+  }
+  return res;
+}
+
+function transformForPrint(groups, scaleMmPerM, zUp, groundOnPlate, extraRotEuler = null, solidifyMm = 0) {
+  if (!groups.length) return { groups: [], stats: { length_mm: 0, width_mm: 0, height_mm: 0, triangles: 0 } };
+
+  const rotMat = extraRotEuler ? new THREE.Matrix4().makeRotationFromEuler(extraRotEuler) : null;
+  const tmp = new THREE.Vector3();
+
+  const outGroups = groups.map((g) => {
+    const src = g.verts;
+    const dst = new Float32Array(src.length);
+    for (let i = 0; i < src.length; i += 3) {
+      const x = src[i] * scaleMmPerM;
+      const y = src[i + 1] * scaleMmPerM;
+      const z = src[i + 2] * scaleMmPerM;
+      if (zUp) tmp.set(x, -z, y);
+      else tmp.set(x, y, z);
+      if (rotMat) tmp.applyMatrix4(rotMat);
+      dst[i] = tmp.x; dst[i + 1] = tmp.y; dst[i + 2] = tmp.z;
+    }
+    const prepared = preparePrintMesh(dst, solidifyMm);
+    return { name: g.name, verts: prepared, triCount: prepared.length / 9 };
+  });
+
+  const b = computeBounds(outGroups);
+  if (groundOnPlate && Number.isFinite(b.minX)) {
+    const sx = -(b.minX + b.maxX) * 0.5;
+    const sy = zUp ? -(b.minY + b.maxY) * 0.5 : -b.minY;
+    const sz = zUp ? -b.minZ : -(b.minZ + b.maxZ) * 0.5;
+    for (const g of outGroups) {
+      const v = g.verts;
+      for (let i = 0; i < v.length; i += 3) {
+        v[i] += sx; v[i + 1] += sy; v[i + 2] += sz;
+      }
+    }
+  }
+
+  const fb = computeBounds(outGroups);
+  const triangles = outGroups.reduce((a, g) => a + g.triCount, 0);
+  return {
+    groups: outGroups,
+    stats: {
+      length_mm: Number((fb.maxX - fb.minX).toFixed(1)),
+      width_mm: Number((zUp ? fb.maxY - fb.minY : fb.maxZ - fb.minZ).toFixed(1)),
+      height_mm: Number((zUp ? fb.maxZ - fb.minZ : fb.maxY - fb.minY).toFixed(1)),
+      triangles,
+    },
+  };
+}
+
+function packBinaryStl(label, groups, stats) {
+  const totalTris = groups.reduce((a, g) => a + g.triCount, 0);
+  const buf = new ArrayBuffer(84 + totalTris * 50);
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(buf);
+
+  const hdrStr = `Armor Foundry Export: ${label} (${stats.length_mm}x${stats.width_mm}x${stats.height_mm}mm)`.slice(0, 80);
+  for (let i = 0; i < 80; i++) u8[i] = i < hdrStr.length ? hdrStr.charCodeAt(i) & 0x7f : 32;
+  dv.setUint32(80, totalTris, true);
+
+  let ofs = 84;
+  for (const g of groups) {
+    const v = g.verts;
+    for (let i = 0; i < v.length; i += 9) {
+      const x0 = v[i], y0 = v[i + 1], z0 = v[i + 2];
+      const x1 = v[i + 3], y1 = v[i + 4], z1 = v[i + 5];
+      const x2 = v[i + 6], y2 = v[i + 7], z2 = v[i + 8];
+      const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
+      const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
+      let nx = e1y * e2z - e1z * e2y;
+      let ny = e1z * e2x - e1x * e2z;
+      let nz = e1x * e2y - e1y * e2x;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len; ny /= len; nz /= len;
+
+      dv.setFloat32(ofs, nx, true); dv.setFloat32(ofs + 4, ny, true); dv.setFloat32(ofs + 8, nz, true);
+      dv.setFloat32(ofs + 12, x0, true); dv.setFloat32(ofs + 16, y0, true); dv.setFloat32(ofs + 20, z0, true);
+      dv.setFloat32(ofs + 24, x1, true); dv.setFloat32(ofs + 28, y1, true); dv.setFloat32(ofs + 32, z1, true);
+      dv.setFloat32(ofs + 36, x2, true); dv.setFloat32(ofs + 40, y2, true); dv.setFloat32(ofs + 44, z2, true);
+      dv.setUint16(ofs + 48, 0, true);
+      ofs += 50;
+    }
+  }
+  return u8;
+}
+
+function packObj(label, groups, stats) {
+  const lines = [
+    `# Armor Foundry Export: ${label}`,
+    `# Dimensions (mm): ${stats.length_mm} x ${stats.width_mm} x ${stats.height_mm}`,
+    '',
+  ];
+  let vOfs = 1;
+  for (const g of groups) {
+    lines.push(`o ${g.name}`);
+    const v = g.verts;
+    for (let i = 0; i < v.length; i += 9) {
+      lines.push(`v ${v[i].toFixed(4)} ${v[i + 1].toFixed(4)} ${v[i + 2].toFixed(4)}`);
+      lines.push(`v ${v[i + 3].toFixed(4)} ${v[i + 4].toFixed(4)} ${v[i + 5].toFixed(4)}`);
+      lines.push(`v ${v[i + 6].toFixed(4)} ${v[i + 7].toFixed(4)} ${v[i + 8].toFixed(4)}`);
+      lines.push(`f ${vOfs} ${vOfs + 1} ${vOfs + 2}`);
+      vOfs += 3;
+    }
+  }
+  return new TextEncoder().encode(lines.join('\n') + '\n');
+}
+
+export function exportSceneClientSide({
+  modelName,
+  partEntries,
+  hiddenParts,
+  format = 'stl',
+  scaleMode = 'ratio',
+  scaleRatio = 72,
+  targetLengthMm = 160,
+  zUp = true,
+  groundOnPlate = true,
+  flatTracks = true,
+  tiltBarrel45 = true,
+  solidifyMm = 0.8,
+}) {
+  const allRaw = extractWorldTriangles(partEntries, hiddenParts);
+  if (!allRaw.length) throw new Error('Keine sichtbaren Bauteile zum Exportieren.');
+
+  const b = computeBounds(allRaw);
+  const maxHoriz = Math.max(b.maxX - b.minX, b.maxZ - b.minZ, 0.001);
+  const scaleMmPerM = scaleMode === 'length' ? targetLengthMm / maxHoriz : 1000.0 / scaleRatio;
+  const scaleTag = scaleMode === 'length' ? `${Math.round(targetLengthMm)}mm` : `1-${Math.round(scaleRatio)}`;
+
+  if (format === 'kit_zip') {
+    const buckets = { wanne: [], turm: [], kanone: [], laufwerk_links: [], laufwerk_rechts: [], zubehoer: [] };
+    for (const g of allRaw) {
+      const k = classifyKitGroup(g.name, g.entry, g.verts);
+      buckets[k].push(g);
+    }
+    // Pieces too small to print on their own go with the accessories
+    for (const key of ['wanne', 'turm', 'kanone', 'laufwerk_links', 'laufwerk_rechts']) {
+      if (!buckets[key].length) continue;
+      const kb = computeBounds(buckets[key]);
+      const ext = Math.max(kb.maxX - kb.minX, kb.maxY - kb.minY, kb.maxZ - kb.minZ) * scaleMmPerM;
+      if (ext < 2.0) { buckets.zubehoer.push(...buckets[key]); buckets[key] = []; }
+    }
+    const spec = [
+      ['wanne', '01_wanne.stl', null],
+      ['turm', '02_turm.stl', null],
+      ['kanone', '03_kanone.stl', zUp && tiltBarrel45 ? new THREE.Euler(0, -Math.PI / 4, 0) : null],
+      ['laufwerk_links', '04_laufwerk_links.stl', zUp && flatTracks ? new THREE.Euler(Math.PI / 2, 0, 0) : null],
+      ['laufwerk_rechts', '05_laufwerk_rechts.stl', zUp && flatTracks ? new THREE.Euler(-Math.PI / 2, 0, 0) : null],
+      ['zubehoer', '06_zubehoer.stl', null],
+    ];
+    const files = {};
+    const lines = [`Armor Foundry — 6-Teile 3D-Druck-Bausatz (${modelName})`, ''];
+    for (const [key, fname, rot] of spec) {
+      if (!buckets[key].length) continue;
+      const p = transformForPrint(buckets[key], scaleMmPerM, zUp, groundOnPlate, rot, solidifyMm);
+      files[fname] = packBinaryStl(`${modelName}_${key}`, p.groups, p.stats);
+      lines.push(`- ${fname}: ${p.stats.length_mm} x ${p.stats.width_mm} x ${p.stats.height_mm} mm (${p.stats.triangles} Dreiecke)`);
+    }
+    if (!buckets.turm.length) lines.push('(Kein 02_turm.stl: dieses Modell hat keinen drehbaren Turm.)');
+    files['DRUCK_ANLEITUNG.txt'] = new TextEncoder().encode(lines.join('\n') + '\n');
+    const zipBytes = fflate.zipSync(files, { level: 1 });
+    return {
+      blob: new Blob([zipBytes], { type: 'application/zip' }),
+      filename: `${modelName}_${scaleTag}_bausatz.zip`,
+    };
+  }
+
+  if (format === 'split_zip') {
+    const hullRaw = extractWorldTriangles(partEntries, hiddenParts, (e) => !e.inTurret);
+    const turretRaw = extractWorldTriangles(partEntries, hiddenParts, (e) => !!e.inTurret);
+    const hullP = transformForPrint(hullRaw, scaleMmPerM, zUp, groundOnPlate, null, solidifyMm);
+    const turretP = transformForPrint(turretRaw, scaleMmPerM, zUp, groundOnPlate, null, solidifyMm);
+
+    const files = {};
+    files[`${modelName}_wanne.stl`] = packBinaryStl(`${modelName}_wanne`, hullP.groups, hullP.stats);
+    if (turretP.groups.length) files[`${modelName}_turm.stl`] = packBinaryStl(`${modelName}_turm`, turretP.groups, turretP.stats);
+    files['DRUCK_ANLEITUNG.txt'] = new TextEncoder().encode(
+      `Armor Foundry — Turm & Wanne (${modelName})\nWanne: ${hullP.stats.length_mm}x${hullP.stats.width_mm}x${hullP.stats.height_mm} mm\nTurm: ${turretP.stats.length_mm}x${turretP.stats.width_mm}x${turretP.stats.height_mm} mm\n`
+    );
+    const zipBytes = fflate.zipSync(files, { level: 1 });
+    return {
+      blob: new Blob([zipBytes], { type: 'application/zip' }),
+      filename: `${modelName}_${scaleTag}_turm_wanne.zip`,
+    };
+  }
+
+  const prepared = transformForPrint(allRaw, scaleMmPerM, zUp, groundOnPlate, null, solidifyMm);
+  if (format === 'obj') {
+    return { blob: new Blob([packObj(modelName, prepared.groups, prepared.stats)], { type: 'text/plain' }), filename: `${modelName}_${scaleTag}.obj` };
+  }
+  return { blob: new Blob([packBinaryStl(modelName, prepared.groups, prepared.stats)], { type: 'application/sla' }), filename: `${modelName}_${scaleTag}.stl` };
+}
