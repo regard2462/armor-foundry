@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Armor Foundry — 3D Vehicle Viewer &amp; Print Studio</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+        "ooz-wasm": "https://cdn.jsdelivr.net/npm/ooz-wasm@2.0.0/index.js",
+        "fflate": "https://cdn.jsdelivr.net/npm/fflate@0.8.2/esm/browser.js",
+        "fzstd": "https://cdn.jsdelivr.net/npm/fzstd@0.1.1/esm/index.mjs"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- Hidden File Inputs for Browser-Only / Drag & Drop -->
+  <input
+    type="file"
+    id="fileImportInput"
+    class="hidden"
+    multiple
+    accept=".grp,.glb,.gltf,.obj,.stl,.3mf,.primitives_processed,.primitives,.pkg,.edm"
+  />
+  <input type="file" id="dirImportInput" class="hidden" webkitdirectory directory multiple />
+
+  <!-- Top Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 16h18l-2 4H5l-2-4z" />
+          <path d="M6.5 16l1.5-5h6.5L16 16" />
+          <path d="M14.5 12.2H22" stroke-linecap="round" />
+          <circle cx="7" cy="18" r="1" fill="currentColor" />
+          <circle cx="12" cy="18" r="1" fill="currentColor" />
+          <circle cx="17" cy="18" r="1" fill="currentColor" />
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">Armor Foundry</div>
+        <div class="brand-sub" data-i18n="brand_sub">3D Vehicle Studio &amp; Slicer Exporter</div>
+      </div>
+    </div>
+
+    <!-- Local Server Path Controls -->
+    <div class="path-bar" id="serverPathBar">
+      <span class="status-dot" id="statusDot"></span>
+      <input
+        type="text"
+        id="gamePathInput"
+        class="path-input"
+        placeholder="Asset / game data folder (.grp archives)"
+        data-i18n-placeholder="path_placeholder"
+        spellcheck="false"
+      />
+      <button class="btn btn-secondary" id="btnApplyPath" data-i18n="btn_link">Link</button>
+      <button class="btn btn-secondary" id="btnBrowseFolder" data-i18n="btn_browse">Browse…</button>
+    </div>
+
+    <!-- Pure Browser (GitHub Pages) Controls -->
+    <div class="path-bar hidden" id="browserModeBar">
+      <span class="status-dot ok"></span>
+      <span class="browser-mode-label" data-i18n="browser_mode_label">Direct Browser Mode (100% local · no download needed)</span>
+      <button class="btn btn-primary" id="btnPickBrowserFolder" data-i18n="btn_pick_folder">Open Game Folder…</button>
+      <button class="btn btn-secondary" id="btnPickBrowserFiles" data-i18n="btn_pick_files">Load File…</button>
+    </div>
+
+    <div class="header-stats">
+      <button class="btn btn-secondary btn-community" id="btnCommunityModal" data-i18n="btn_community" data-i18n-title="btn_community_title" title="Load custom &amp; community 3D models or formats from other games">
+        + Community Models
+      </button>
+      <span class="stat-pill" id="statTexQuality">—</span>
+      <span class="stat-pill" id="statVehicleCount">0 Models</span>
+      <div class="lang-toggle" id="langToggle" title="Language / Sprache">
+        <button class="lang-btn active" data-lang="en">EN</button>
+        <button class="lang-btn" data-lang="de">DE</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main 3-Column Workspace -->
+  <main class="workspace">
+    <!-- Left Panel: Vehicle Catalog -->
+    <aside class="panel panel-left">
+      <div class="panel-header">
+        <h2 data-i18n="catalog_title">Model Catalog</h2>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button class="btn-mini btn-mini-accent" id="btnImportFile" data-i18n="btn_import" data-i18n-title="btn_import_title" title="Load local file (.grp, .glb, .obj, .stl, .3mf, WoT, DCS)">+ Import</button>
+          <span class="badge" id="filteredCount">0</span>
+        </div>
+      </div>
+
+      <!-- Category Tabs: Tanks / Aircraft / Helis / Ships / Custom -->
+      <div class="category-tabs" id="categoryTabs">
+        <button class="cat-tab active" data-cat="tanks" data-i18n="cat_tanks">Tanks</button>
+        <button class="cat-tab" data-cat="aircrafts" data-i18n="cat_aircrafts">Aircraft</button>
+        <button class="cat-tab" data-cat="helicopters" data-i18n="cat_helicopters">Helis</button>
+        <button class="cat-tab" data-cat="ships" data-i18n="cat_ships">Ships</button>
+        <button class="cat-tab" data-cat="community" data-i18n="cat_community">Custom</button>
+      </div>
+
+      <div class="search-wrap">
+        <input
+          type="text"
+          id="vehicleSearch"
+          class="search-input"
+          placeholder="Search… (e.g. E100, Tiger, F-16, Bismarck)"
+          data-i18n-placeholder="search_placeholder"
+          autocomplete="off"
+        />
+      </div>
+
+      <div class="nation-filters" id="nationFilters">
+        <button class="chip active" data-nation="ALL" data-i18n="nation_all">All</button>
+        <button class="chip" data-nation="DE">DE</button>
+        <button class="chip" data-nation="US">US</button>
+        <button class="chip" data-nation="USSR">USSR</button>
+        <button class="chip" data-nation="UK">UK</button>
+        <button class="chip" data-nation="JP">JP</button>
+        <button class="chip" data-nation="CN">CN</button>
+        <button class="chip" data-nation="FR">FR</button>
+        <button class="chip" data-nation="IT">IT</button>
+        <button class="chip" data-nation="SE">SE</button>
+        <button class="chip" data-nation="IL">IL</button>
+      </div>
+
+      <div class="vehicle-list" id="vehicleList">
+        <div class="empty-hint" data-i18n="loading_archives">Loading model archives…</div>
+      </div>
+    </aside>
+
+    <!-- Center: 3D Viewport -->
+    <section class="viewport-wrap" id="viewportWrap">
+      <div id="viewport3d" class="viewport3d"></div>
+
+      <!-- Drag & Drop Overlay -->
+      <div class="drop-overlay hidden" id="dropOverlay">
+        <div class="drop-card">
+          <h3 data-i18n="drop_title">Drop 3D File Here</h3>
+          <p data-i18n-html="drop_desc">Supported: <code>.grp</code> (Dagor/Mods), <code>.glb</code>, <code>.gltf</code>, <code>.obj</code>, <code>.stl</code>, <code>.3mf</code>, <code>.primitives_processed</code>/<code>.pkg</code> (WoT), <code>.edm</code> (DCS)</p>
+        </div>
+      </div>
+
+      <!-- Loading Overlay -->
+      <div class="loading-overlay hidden" id="loadingOverlay">
+        <div class="spinner"></div>
+        <div id="loadingText" data-i18n="loading_model">Loading 3D model…</div>
+      </div>
+
+      <!-- Welcome Overlay -->
+      <div class="welcome-overlay" id="welcomeOverlay">
+        <div class="welcome-card">
+          <h3 data-i18n="welcome_title">Select a Vehicle or Drop a File</h3>
+          <p data-i18n-html="welcome_desc">
+            Pick a tank, aircraft, or ship on the left — or drag &amp; drop any
+            <code>.grp</code>, <code>.glb</code>, <code>.obj</code>, <code>.stl</code>, <code>.3mf</code>,
+            WoT <code>.pkg</code>, or DCS <code>.edm</code> file directly into this window!
+          </p>
+          <div class="welcome-actions">
+            <button class="btn btn-primary" id="btnWelcomeImport" data-i18n="btn_welcome_import">Open 3D File…</button>
+            <button class="btn btn-secondary" id="btnWelcomeCommunity" data-i18n="btn_welcome_community">Community Models &amp; Formats</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Top HUD Row -->
+      <div class="vp-top-row">
+        <div class="vp-title-bar hidden" id="vpTitleBar">
+          <div class="vp-tank-name" id="vpVehicleName">—</div>
+          <div class="vp-tank-meta" id="vpVehicleMeta">—</div>
+        </div>
+
+        <div class="vp-paint-bar hidden" id="vpPaintBar" data-i18n-title="paint_bar_title" title="Select vehicle paint / camo">
+          <span class="paint-label" data-i18n="paint_label">Paint</span>
+          <div class="paint-swatches" id="paintSwatches">
+            <button class="swatch swatch-auto active" data-paint="auto" data-i18n-title="paint_auto" title="Original game paint (from game assets)">OG</button>
+            <button class="swatch" data-paint="dunkelgelb" style="background:#c4b280" data-i18n-title="paint_dunkelgelb" title="Dunkelgelb (Dark Yellow)"></button>
+            <button class="swatch" data-paint="panzergrau" style="background:#6a7278" data-i18n-title="paint_panzergrau" title="Panzergrau (Panzer Grey)"></button>
+            <button class="swatch" data-paint="olive_drab" style="background:#768058" data-i18n-title="paint_olive_drab" title="Olive Drab"></button>
+            <button class="swatch" data-paint="soviet_4bo" style="background:#667c4e" data-i18n-title="paint_soviet_4bo" title="4BO Green"></button>
+            <button class="swatch" data-paint="nato_green" style="background:#5e7254" data-i18n-title="paint_nato_green" title="NATO Green"></button>
+            <button class="swatch" data-paint="desert_tan" style="background:#d6c094" data-i18n-title="paint_desert_tan" title="Desert Sand"></button>
+            <button class="swatch" data-paint="winter_white" style="background:#e4e8e6" data-i18n-title="paint_winter_white" title="Winter White"></button>
+            <button class="swatch" data-paint="primer_red" style="background:#944c3e" data-i18n-title="paint_primer_red" title="Red Primer"></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Floating Toolbar -->
+      <div class="vp-toolbar">
+        <div class="tool-group">
+          <button class="tool-btn active" data-shader="textured" data-i18n="shader_textured">Painted</button>
+          <button class="tool-btn" data-shader="clay" data-i18n="shader_clay">Print Clay</button>
+          <button class="tool-btn" data-shader="metal" data-i18n="shader_metal">Metal</button>
+          <button class="tool-btn" data-shader="wireframe" data-i18n="shader_wireframe">Wireframe</button>
+          <button class="tool-btn" data-shader="normals" data-i18n="shader_normals">Normals</button>
+        </div>
+
+        <div class="tool-divider"></div>
+
+        <button class="tool-btn" id="btnSharpEdges" data-i18n="btn_sharp_edges" data-i18n-title="btn_sharp_edges_title" title="Sharp armor plate edges (Flat Shading)">
+          Sharp Edges
+        </button>
+        <button class="tool-btn hidden" id="btnPhysTracks" data-i18n="btn_phys_tracks" data-i18n-title="btn_phys_tracks_title" title="Load real 3D track links from phys_tracks.grp (also for 3D printing!)">
+          3D Tracks
+        </button>
+
+        <div class="tool-divider"></div>
+
+        <div class="tool-group">
+          <label class="tool-label" data-i18n="lbl_lod">LOD</label>
+          <select id="lodSelect" class="tool-select">
+            <option value="0">LOD 0 (Max / Print)</option>
+          </select>
+        </div>
+
+        <div class="tool-group">
+          <label class="tool-label" data-i18n="lbl_variant">Variant</label>
+          <select id="variantSelect" class="tool-select">
+            <option value="">Normal</option>
+          </select>
+        </div>
+
+        <div class="tool-divider"></div>
+
+        <div class="tool-group">
+          <button class="tool-btn" data-cam="iso" data-i18n="cam_iso">Iso</button>
+          <button class="tool-btn" data-cam="front" data-i18n="cam_front">Front</button>
+          <button class="tool-btn" data-cam="side" data-i18n="cam_side">Side</button>
+          <button class="tool-btn" data-cam="top" data-i18n="cam_top">Top</button>
+          <button class="tool-btn" data-cam="bottom" data-i18n="cam_bottom">Bottom</button>
+        </div>
+
+        <div class="tool-divider vp-turret-div hidden" id="vpTurretDiv"></div>
+
+        <div class="tool-group vp-turret-quick hidden" id="vpTurretQuick" data-i18n-title="turret_quick_title" title="Rotate turret (Gun &amp; wheels in “Rigging” tab)">
+          <label class="tool-label" for="quickTurretYaw" data-i18n="lbl_turret_quick">Turret</label>
+          <input type="range" id="quickTurretYaw" class="quick-range" min="-180" max="180" value="0" />
+          <span class="quick-val" id="quickTurretVal">0°</span>
+        </div>
+
+        <div class="tool-divider"></div>
+
+        <button class="tool-btn" id="btnBuildPlate" data-i18n="btn_build_plate" data-i18n-title="btn_build_plate_title" title="Toggle 250×250mm 3D print bed preview">
+          Build Plate
+        </button>
+      </div>
+    </section>
+
+    <!-- Right Panel: Tabbed Studio -->
+    <aside class="panel panel-right">
+      <div class="right-tabs" id="rightTabs">
+        <button class="tab-btn active" data-tab="print" data-i18n="tab_print">3D Print</button>
+        <button class="tab-btn" data-tab="rig" data-i18n="tab_rig">Rigging</button>
+        <button class="tab-btn" data-tab="parts" data-i18n="tab_parts">Parts</button>
+      </div>
+
+      <!-- TAB 1: 3D Print Export -->
+      <div class="tab-pane active" id="tab-print">
+        <div class="panel-header">
+          <h2 data-i18n="print_header">3D Print Export</h2>
+          <span class="badge badge-accent" data-i18n="badge_slicer_ready">Slicer-Ready</span>
+        </div>
+
+        <div class="form-row">
+          <label data-i18n="lbl_export_mode">Export Mode</label>
+          <div class="segmented segmented-5" id="formatToggle">
+            <button class="seg-btn active" data-fmt="stl" data-i18n="fmt_stl" data-i18n-title="fmt_stl_title" title="Complete model in 1 STL file">STL</button>
+            <button class="seg-btn" data-fmt="split_zip" data-i18n="fmt_split" data-i18n-title="fmt_split_title" title="2 STLs in ZIP: Hull &amp; Turret separated">2 Parts</button>
+            <button class="seg-btn" data-fmt="kit_zip" data-i18n="fmt_kit" data-i18n-title="fmt_kit_title" title="6-Part Model Kit (.ZIP): Hull, Turret, Gun, Left/Right Running Gear &amp; Accessories separated">Model Kit</button>
+            <button class="seg-btn" data-fmt="glb" data-i18n="fmt_glb" data-i18n-title="fmt_glb_title" title="glTF 2.0 (.GLB) WITH real textures — ideal for Blender, Windows 3D Viewer &amp; multicolor">GLB</button>
+            <button class="seg-btn" data-fmt="obj" data-i18n="fmt_obj" data-i18n-title="fmt_obj_title" title="Wavefront OBJ with separate part groups">OBJ</button>
+          </div>
+          <div class="hint-text hidden" id="splitHint" data-i18n-html="hint_split">
+            Creates a <strong>.ZIP</strong> with 2 separate STLs (<code>hull.stl</code> &amp; <code>turret.stl</code>), both flat at Z=0 — ideal for a physically rotatable turret!
+          </div>
+          <div class="hint-text hidden" id="kitHint" data-i18n-html="hint_kit">
+            <strong>6-Part Model Kit (.ZIP):</strong> Automatically splits the vehicle into <code>01_wanne</code> (Hull), <code>02_turm</code> (Turret), <code>03_kanone</code> (Gun), <code>04/05_laufwerk_l/r</code> (Tracks) &amp; <code>06_zubehoer</code> (Accessories) + printing guide — far fewer supports &amp; cleaner surfaces!
+          </div>
+          <div class="hint-text hidden" id="glbHint" data-i18n-html="hint_glb">
+            <strong>Textured <code>.GLB</code> (glTF 2.0):</strong> Includes real game textures, alpha-tested tracks &amp; current pose — open directly in <strong>Blender</strong>, <strong>Windows 3D Viewer</strong>, or <strong>Bambu Studio</strong>!
+          </div>
+        </div>
+
+        <div class="form-row">
+          <label data-i18n="lbl_scaling">Scaling</label>
+          <div class="segmented" id="scaleModeToggle">
+            <button class="seg-btn active" data-mode="ratio" data-i18n="mode_ratio">Scale Ratio</button>
+            <button class="seg-btn" data-mode="length" data-i18n="mode_length">Length (mm)</button>
+          </div>
+        </div>
+
+        <div class="form-row" id="ratioRow">
+          <div class="preset-chips" id="scalePresets">
+            <button class="chip" data-ratio="35">1:35</button>
+            <button class="chip" data-ratio="48">1:48</button>
+            <button class="chip active" data-ratio="72">1:72</button>
+            <button class="chip" data-ratio="100">1:100</button>
+            <button class="chip" data-ratio="144">1:144</button>
+            <button class="chip" data-ratio="350">1:350</button>
+            <button class="chip" data-ratio="700">1:700</button>
+          </div>
+        </div>
+
+        <div class="form-row hidden" id="lengthRow">
+          <div class="length-input-wrap">
+            <input type="range" id="targetLengthRange" min="40" max="350" value="160" />
+            <div class="num-unit">
+              <input type="number" id="targetLengthInput" min="20" max="600" value="160" />
+              <span>mm</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="dims-box">
+          <div class="dim-item">
+            <span class="dim-label" data-i18n="dim_length">Length</span>
+            <span class="dim-val" id="dimL">— mm</span>
+          </div>
+          <div class="dim-item">
+            <span class="dim-label" data-i18n="dim_width">Width</span>
+            <span class="dim-val" id="dimW">— mm</span>
+          </div>
+          <div class="dim-item">
+            <span class="dim-label" data-i18n="dim_height">Height</span>
+            <span class="dim-val" id="dimH">— mm</span>
+          </div>
+        </div>
+        <div class="print-warning hidden" id="printWarning" data-i18n="print_warning">
+          Model exceeds 250 mm — consider reducing the scale or splitting in your slicer.
+        </div>
+
+        <div class="checkbox-group">
+          <label class="chk">
+            <input type="checkbox" id="chkZUp" checked />
+            <span data-i18n="chk_z_up">Z-axis up (Cura / Prusa / Bambu)</span>
+          </label>
+          <label class="chk">
+            <input type="checkbox" id="chkGround" checked />
+            <span data-i18n="chk_ground">Set flat on build plate (Z = 0)</span>
+          </label>
+          <label class="chk">
+            <input type="checkbox" id="chkApplyPose" checked />
+            <span data-i18n="chk_apply_pose">Apply current turret / gun pose</span>
+          </label>
+          <label class="chk" data-i18n-title="chk_solidify_title" title="Thickens thin single-sided game armor sheets (skirts, hatches) inward for clean slicing">
+            <input type="checkbox" id="chkSolidify" checked />
+            <span data-i18n="chk_solidify">Thicken thin walls (Solidify)</span>
+            <input type="number" id="solidifyMmInput" class="mini-num" min="0.3" max="3.0" step="0.1" value="0.8" />
+            <span class="mini-unit">mm</span>
+          </label>
+        </div>
+
+        <div class="checkbox-group hidden" id="kitOptionsBox">
+          <label class="chk">
+            <input type="checkbox" id="chkFlatTracks" checked />
+            <span data-i18n="chk_flat_tracks">Lay L/R running gear flat on side (fewer supports)</span>
+          </label>
+          <label class="chk">
+            <input type="checkbox" id="chkTiltBarrel" checked />
+            <span data-i18n="chk_tilt_barrel">Tilt gun barrel 45° (stronger print)</span>
+          </label>
+        </div>
+
+        <div class="quick-print-tools">
+          <button class="btn-mini btn-mini-accent" id="btnHideFragileQuick" data-i18n="btn_hide_fragile_quick">Hide Antennas / Thin</button>
+          <button class="btn-mini" id="btnToggleTracksQuick" data-i18n="btn_toggle_tracks_quick">Toggle Tracks</button>
+          <button class="btn-mini" id="btnToggleWeaponsQuick" data-i18n="btn_toggle_weapons_quick">Toggle Weapons</button>
+        </div>
+
+        <button class="btn btn-primary btn-export" id="btnExport" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+          <span id="btnExportLabel">Save as 3D Print File (.STL)</span>
+        </button>
+      </div>
+
+      <!-- TAB 2: Articulation / Movable Parts -->
+      <div class="tab-pane" id="tab-rig">
+        <div class="panel-header">
+          <h2 data-i18n="rig_header">Articulated Parts</h2>
+          <span class="badge" id="rigSummary" data-i18n="rig_none">No Model</span>
+        </div>
+
+        <label class="switch-row">
+          <div>
+            <div class="switch-title" data-i18n="rig_enable_title">Enable Articulation</div>
+            <div class="switch-sub" data-i18n="rig_enable_sub">Rotate turret, gun &amp; wheels via the skeleton</div>
+          </div>
+          <input type="checkbox" id="chkRigEnabled" class="toggle-switch" checked />
+        </label>
+
+        <div id="rigControlsBody">
+          <div class="rig-card">
+            <div class="rig-card-head">
+              <label class="chk">
+                <input type="checkbox" id="chkTurretEnabled" checked />
+                <strong data-i18n="rig_turret_yaw">Rotate Turret (Yaw)</strong>
+              </label>
+              <span class="rig-val" id="valTurretYaw">0°</span>
+            </div>
+            <input type="range" id="sliderTurretYaw" min="-180" max="180" value="0" step="1" class="rig-slider" />
+            <label class="chk chk-sub">
+              <input type="checkbox" id="chkAutoTurret" />
+              <span data-i18n="rig_auto_turret">Auto-sweep turret</span>
+            </label>
+          </div>
+
+          <div class="rig-card">
+            <div class="rig-card-head">
+              <label class="chk">
+                <input type="checkbox" id="chkGunEnabled" checked />
+                <strong data-i18n="rig_gun_pitch">Elevate Gun (Pitch)</strong>
+              </label>
+              <span class="rig-val" id="valGunPitch">0°</span>
+            </div>
+            <input type="range" id="sliderGunPitch" min="-15" max="45" value="0" step="1" class="rig-slider" />
+          </div>
+
+          <div class="rig-card">
+            <div class="rig-card-head">
+              <label class="chk">
+                <input type="checkbox" id="chkWheelsEnabled" checked />
+                <strong data-i18n="rig_wheel_spin">Spin Wheels</strong>
+              </label>
+              <span class="rig-val" id="valWheelSpin">0°</span>
+            </div>
+            <input type="range" id="sliderWheelSpin" min="0" max="360" value="0" step="1" class="rig-slider" />
+            <label class="chk chk-sub">
+              <input type="checkbox" id="chkAutoWheels" />
+              <span data-i18n="rig_auto_wheels">Drive animation (continuous wheel spin)</span>
+            </label>
+          </div>
+
+          <button class="btn btn-secondary btn-full" id="btnResetPose" data-i18n="btn_reset_pose">Reset Pose to 0°</button>
+        </div>
+      </div>
+
+      <!-- TAB 3: Parts Inspector -->
+      <div class="tab-pane tab-pane-parts" id="tab-parts">
+        <div class="panel-header">
+          <h2 data-i18n="parts_header">Parts</h2>
+          <span class="badge" id="partsCount">0</span>
+        </div>
+
+        <div class="parts-actions">
+          <button class="btn-mini" id="btnPartsAll" data-i18n="btn_parts_all">Show All</button>
+          <button class="btn-mini" id="btnPartsNone" data-i18n="btn_parts_none">Hide All</button>
+          <button class="btn-mini" id="btnToggleTracks" data-i18n="btn_parts_tracks">Tracks</button>
+          <button class="btn-mini" id="btnToggleWeapons" data-i18n="btn_parts_weapons">Weapons</button>
+          <button class="btn-mini btn-mini-accent" id="btnHideFragile" data-i18n="btn_parts_fragile">Hide Thin</button>
+        </div>
+
+        <input
+          type="text"
+          id="partSearch"
+          class="search-input search-small"
+          placeholder="Filter parts… (track, turret, gun, wheel)"
+          data-i18n-placeholder="part_search_placeholder"
+        />
+
+        <div class="parts-list" id="partsList">
+          <div class="empty-hint" data-i18n="parts_empty">No model loaded yet.</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Community Models & Supported Formats Modal -->
+  <div class="modal-backdrop hidden" id="communityModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="modal_title">Community Models &amp; Supported Formats</h3>
+        <button class="btn-close" id="btnCloseCommunity">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc" data-i18n-html="modal_desc">
+          Simply <strong>drag &amp; drop</strong> any 3D model into the window — everything runs 100% locally in your browser and can be scaled and exported to <code>.STL</code> right away:
+        </p>
+
+        <div class="format-grid">
+          <div class="fmt-box">
+            <strong>Dagor Engine (.grp)</strong>
+            <span data-i18n="fmt_dagor_desc">Tanks, aircraft, ships, Enlisted &amp; community mods</span>
+          </div>
+          <div class="fmt-box">
+            <strong>Standard 3D (.glb / .obj / .stl / .3mf)</strong>
+            <span data-i18n="fmt_std_desc">Any models from Printables, MakerWorld, Thingiverse &amp; Sketchfab</span>
+          </div>
+          <div class="fmt-box">
+            <strong>World of Tanks (.primitives_processed / .pkg)</strong>
+            <span data-i18n="fmt_wot_desc">Directly from WoT packages &amp; BigWorld files</span>
+          </div>
+          <div class="fmt-box">
+            <strong>DCS World (.edm)</strong>
+            <span data-i18n="fmt_dcs_desc">Unencrypted ground vehicles &amp; community mods</span>
+          </div>
+        </div>
+
+        <div class="modal-links-title" data-i18n="modal_links_title">Free Community 3D Model Sources:</div>
+        <div class="modal-links">
+          <a href="https://www.printables.com/search/models?q=tank" target="_blank" rel="noopener">Printables · Tanks &amp; Vehicles (STL)</a>
+          <a href="https://makerworld.com/en/search/models?keyword=tank" target="_blank" rel="noopener">MakerWorld · Scale Models (3MF/STL)</a>
+          <a href="https://www.thingiverse.com/search?q=tank&type=things" target="_blank" rel="noopener">Thingiverse · Military Vehicles (STL)</a>
+          <a href="https://sketchfab.com/search?q=tank&type=models&features=downloadable" target="_blank" rel="noopener">Sketchfab · Downloadable 3D (GLB)</a>
+        </div>
+
+        <div class="modal-footer">
+          <button class="btn btn-primary" id="btnModalImportFile" data-i18n="btn_modal_file">Open Local File(s) Now…</button>
+          <button class="btn btn-secondary" id="btnModalImportDir" data-i18n="btn_modal_dir">Open Folder in Browser…</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
