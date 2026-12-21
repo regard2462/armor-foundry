@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import * as fflate from 'fflate';
 
+const VERTEX_STEP = [0.8191725134, 0.6710436067, 0.5497004779];
 const LEFT_RE = /(_l(_\d+|$)|_l_0|_l_drive|_l_back|_l_front|_l_idler|track_l)/i;
 const RIGHT_RE = /(_r(_\d+|$)|_r_0|_r_drive|_r_back|_r_front|_r_idler|track_r)/i;
 const ACCESSORY_RE = /(hatch|decor|mg_|antenna|lantern|lamp|optic|sight|smoke|grenade|cable|tool|box|bag|barrel_a|water|spare|flag)/i;
@@ -112,7 +113,7 @@ function turnToXForward(groups) {
  * give open single-sided shells a real wall thickness (closed shells stay as they are).
  * Input and output are triangle soups (9 floats per triangle).
  */
-export function preparePrintMesh(soup, thicknessMm = 0) {
+export function preparePrintMesh(soup, thicknessMm = 0, seed = 0) {
   const triCount = Math.floor(soup.length / 9);
   if (!triCount) return soup;
 
@@ -159,14 +160,14 @@ export function preparePrintMesh(soup, thicknessMm = 0) {
     }
     return root;
   };
-  const edgeFaces = new Map(); // edge -> [first face, second face, count, both in the same direction]
+  const edgeFaces = new Map(); // edge -> [first face, last face, count, both in the same direction, all but the first]
   for (let f = 0; f < nF; f++) {
     for (let k = 0; k < 3; k++) {
       const a = faces[f * 3 + k], b = faces[f * 3 + (k + 1) % 3];
       const key = a < b ? a * nW + b : b * nW + a;
       const e = edgeFaces.get(key);
-      if (!e) edgeFaces.set(key, [f, -1, 1, a < b]);
-      else { e[2]++; e[1] = f; e[3] = e[3] === a < b; }
+      if (!e) edgeFaces.set(key, [f, -1, 1, a < b, []]);
+      else { e[2]++; e[1] = f; e[4].push(f); e[3] = e[3] === a < b; }
     }
   }
   for (const [f0, f1, n, sameDir] of edgeFaces.values()) {
@@ -180,19 +181,47 @@ export function preparePrintMesh(soup, thicknessMm = 0) {
   for (let f = 0; f < nF; f++) {
     if (find(f) !== f && turned[f]) { const t = faces[f * 3 + 1]; faces[f * 3 + 1] = faces[f * 3 + 2]; faces[f * 3 + 2] = t; }
   }
-  // Give every shell its own copy of the vertices it uses
-  const shellVert = new Map();
+  // Join the corners of neighbouring faces to vertices again, but only within a shell and only
+  // between two faces with matching direction. Every edge then has at most two faces.
+  const corner = new Int32Array(nF * 3);
+  for (let i = 0; i < corner.length; i++) corner[i] = i;
+  const root = (i) => { while (corner[i] !== i) { corner[i] = corner[corner[i]]; i = corner[i]; } return i; };
+  const joinCorners = (a, b) => { const x = root(a), y = root(b); if (x !== y) corner[y] = x; };
+  const edgeStart = (f, a, b) => { // corner of f where its edge a-b starts
+    for (let k = 0; k < 3; k++) {
+      const p = faces[f * 3 + k], q = faces[f * 3 + (k + 1) % 3];
+      if ((p === a && q === b) || (p === b && q === a)) return k;
+    }
+    return -1;
+  };
+  const joinFaces = (f0, f1, a, b) => {
+    const k0 = edgeStart(f0, a, b), k1 = edgeStart(f1, a, b);
+    if (faces[f0 * 3 + k0] === faces[f1 * 3 + k1]) return false; // same direction: a twisted sheet
+    joinCorners(f0 * 3 + k0, f1 * 3 + (k1 + 1) % 3);
+    joinCorners(f0 * 3 + (k0 + 1) % 3, f1 * 3 + k1);
+    return true;
+  };
+  for (const [key, [f0, f1, n, , more]] of edgeFaces) {
+    if (n < 2) continue;
+    const a = Math.floor(key / nW), b = key % nW;
+    if (n === 2) { joinFaces(f0, f1, a, b); continue; }
+    const open = [];
+    for (const f of [f0, ...more]) {
+      const m = open.findIndex((o) => find(o) === find(f) && joinFaces(o, f, a, b));
+      if (m >= 0) open.splice(m, 1); else open.push(f);
+    }
+  }
+  const cornerVert = new Map();
   const labels = [];
   const weldedV = vx.slice();
   vx.length = 0;
   for (let i = 0; i < faces.length; i++) {
-    const shell = find(Math.floor(i / 3)), w = faces[i];
-    const key = shell * nW + w;
-    let id = shellVert.get(key);
+    const r = root(i), w = faces[i];
+    let id = cornerVert.get(r);
     if (id === undefined) {
       id = labels.length;
-      shellVert.set(key, id);
-      labels.push(shell);
+      cornerVert.set(r, id);
+      labels.push(find(Math.floor(i / 3)));
       vx.push(weldedV[w * 3], weldedV[w * 3 + 1], weldedV[w * 3 + 2]);
     }
     faces[i] = id;
@@ -277,6 +306,13 @@ export function preparePrintMesh(soup, thicknessMm = 0) {
     }
   }
 
+  // Slicers match edges by position and mix up faces that share an edge exactly without
+  // belonging together, so every vertex is moved by its own few thousandths of a millimetre.
+  for (let i = 0; i < outV.length / 3; i++) {
+    const n = seed * 1000003 + (i % nV) + 1;
+    for (let k = 0; k < 3; k++) outV[i * 3 + k] += (((n * VERTEX_STEP[k]) % 1) - 0.5) * 0.01;
+  }
+
   const res = new Float32Array(outF.length * 3);
   for (let i = 0; i < outF.length; i++) {
     const v = outF[i] * 3;
@@ -285,13 +321,86 @@ export function preparePrintMesh(soup, thicknessMm = 0) {
   return res;
 }
 
-function transformForPrint(groups, scaleMmPerM, zUp, groundOnPlate, extraRotEuler = null, solidifyMm = 0) {
+/**
+ * Accessories sit all over the vehicle, so most of them would hang in the air. Put every loose
+ * piece (bodies that touch each other) on the plate and lay the pieces out next to each other.
+ */
+export function layOutPieces(groups, gapMm = 3) {
+  const total = groups.reduce((a, g) => a + g.verts.length, 0);
+  const soup = new Float32Array(total);
+  let ofs = 0;
+  for (const g of groups) { soup.set(g.verts, ofs); ofs += g.verts.length; }
+  const nT = total / 9;
+  if (!nT) return groups;
+
+  const union = (n) => {
+    const p = Int32Array.from({ length: n }, (_, i) => i);
+    const find = (i) => { while (p[i] !== i) { p[i] = p[p[i]]; i = p[i]; } return i; };
+    return { find, join: (a, b) => { const x = find(a), y = find(b); if (x !== y) p[y] = x; } };
+  };
+  // Bodies: triangles that share a vertex
+  const tris = union(nT);
+  const firstTri = new Map();
+  for (let i = 0; i < nT * 3; i++) {
+    const k = `${soup[i * 3]},${soup[i * 3 + 1]},${soup[i * 3 + 2]}`;
+    const t = Math.floor(i / 3), o = firstTri.get(k);
+    if (o === undefined) firstTri.set(k, t); else tris.join(o, t);
+  }
+  const boxes = new Map();
+  for (let t = 0; t < nT; t++) {
+    const r = tris.find(t);
+    let b = boxes.get(r);
+    if (!b) { b = { lo: [Infinity, Infinity, Infinity], hi: [-Infinity, -Infinity, -Infinity], tris: [] }; boxes.set(r, b); }
+    b.tris.push(t);
+    for (let i = 0; i < 9; i++) {
+      const v = soup[t * 9 + i], k = i % 3;
+      if (v < b.lo[k]) b.lo[k] = v;
+      if (v > b.hi[k]) b.hi[k] = v;
+    }
+  }
+  // Pieces: bodies whose boxes touch
+  const bodies = [...boxes.values()].sort((a, b) => a.lo[0] - b.lo[0]);
+  const near = 0.05;
+  const joined = union(bodies.length);
+  for (let i = 0; i < bodies.length; i++) {
+    const a = bodies[i];
+    for (let j = i + 1; j < bodies.length && bodies[j].lo[0] <= a.hi[0] + near; j++) {
+      const b = bodies[j];
+      if (a.lo[1] <= b.hi[1] + near && b.lo[1] <= a.hi[1] + near && a.lo[2] <= b.hi[2] + near && b.lo[2] <= a.hi[2] + near) joined.join(i, j);
+    }
+  }
+  const pieces = new Map();
+  bodies.forEach((b, i) => {
+    const r = joined.find(i);
+    const p = pieces.get(r);
+    if (!p) { pieces.set(r, { lo: b.lo.slice(), hi: b.hi.slice(), tris: b.tris.slice() }); return; }
+    for (let k = 0; k < 3; k++) { p.lo[k] = Math.min(p.lo[k], b.lo[k]); p.hi[k] = Math.max(p.hi[k], b.hi[k]); }
+    for (const t of b.tris) p.tris.push(t);
+  });
+
+  // Rows of roughly equal length, deepest pieces first
+  const list = [...pieces.values()].map((p) => ({ ...p, w: p.hi[0] - p.lo[0], d: p.hi[1] - p.lo[1] })).sort((a, b) => b.d - a.d);
+  const area = list.reduce((a, p) => a + (p.w + gapMm) * (p.d + gapMm), 0);
+  const rowLen = Math.max(Math.sqrt(area) * 1.2, ...list.map((p) => p.w));
+  let x = 0, y = 0, rowDepth = 0;
+  return list.map((p, i) => {
+    if (x > 0 && x + p.w > rowLen) { x = 0; y += rowDepth + gapMm; rowDepth = 0; }
+    const shift = [x - p.lo[0], y - p.lo[1], -p.lo[2]];
+    x += p.w + gapMm;
+    rowDepth = Math.max(rowDepth, p.d);
+    const verts = new Float32Array(p.tris.length * 9);
+    p.tris.forEach((t, n) => { for (let k = 0; k < 9; k++) verts[n * 9 + k] = soup[t * 9 + k] + shift[k % 3]; });
+    return { name: `piece_${i + 1}`, verts, triCount: p.tris.length };
+  });
+}
+
+function transformForPrint(groups, scaleMmPerM, zUp, groundOnPlate, extraRotEuler = null, solidifyMm = 0, separate = false) {
   if (!groups.length) return { groups: [], stats: { length_mm: 0, width_mm: 0, height_mm: 0, triangles: 0 } };
 
   const rotMat = extraRotEuler ? new THREE.Matrix4().makeRotationFromEuler(extraRotEuler) : null;
   const tmp = new THREE.Vector3();
 
-  const outGroups = groups.map((g) => {
+  let outGroups = groups.map((g, gi) => {
     const src = g.verts;
     const dst = new Float32Array(src.length);
     for (let i = 0; i < src.length; i += 3) {
@@ -303,9 +412,11 @@ function transformForPrint(groups, scaleMmPerM, zUp, groundOnPlate, extraRotEule
       if (rotMat) tmp.applyMatrix4(rotMat);
       dst[i] = tmp.x; dst[i + 1] = tmp.y; dst[i + 2] = tmp.z;
     }
-    const prepared = preparePrintMesh(dst, solidifyMm);
+    const prepared = preparePrintMesh(dst, solidifyMm, gi);
     return { name: g.name, verts: prepared, triCount: prepared.length / 9 };
   });
+
+  if (separate && zUp && groundOnPlate) outGroups = layOutPieces(outGroups);
 
   const b = computeBounds(outGroups);
   if (groundOnPlate && Number.isFinite(b.minX)) {
@@ -438,10 +549,11 @@ export function exportSceneClientSide({
     const lines = [`Armor Foundry — 6-Teile 3D-Druck-Bausatz (${modelName})`, ''];
     for (const [key, fname, rot] of spec) {
       if (!buckets[key].length) continue;
-      const p = transformForPrint(buckets[key], scaleMmPerM, zUp, groundOnPlate, rot, solidifyMm);
+      const p = transformForPrint(buckets[key], scaleMmPerM, zUp, groundOnPlate, rot, solidifyMm, key === 'zubehoer');
       files[fname] = packBinaryStl(`${modelName}_${key}`, p.groups, p.stats);
       lines.push(`- ${fname}: ${p.stats.length_mm} x ${p.stats.width_mm} x ${p.stats.height_mm} mm (${p.stats.triangles} Dreiecke)`);
     }
+    lines.push('', 'Slicer: Stützstrukturen einschalten (Baum/Organisch). Bei feinen Teilen hilft zusätzlich ein Rand (Brim).');
     if (!buckets.turm.length) lines.push('(Kein 02_turm.stl: dieses Modell hat keinen drehbaren Turm.)');
     files['DRUCK_ANLEITUNG.txt'] = new TextEncoder().encode(lines.join('\n') + '\n');
     const zipBytes = fflate.zipSync(files, { level: 1 });

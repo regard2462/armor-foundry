@@ -168,7 +168,46 @@ def _boundary_edges(faces: np.ndarray, n_v: int) -> np.ndarray:
     return np.repeat(edges, np.abs(n), axis=0)
 
 
-def prepare_print_mesh(verts: np.ndarray, faces: np.ndarray, thickness_mm: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
+def _join_corners(faces: np.ndarray, shell: np.ndarray, n_v: int) -> np.ndarray:
+    """
+    Joins the corners of neighbouring faces to vertices, but only within a shell and only between
+    two faces with matching direction. Every edge then has at most two faces. Returns a vertex
+    label for each of the 3 * F corners.
+    """
+    n_f = len(faces)
+    f = faces.astype(np.int64)
+    start = np.arange(n_f * 3)
+    end = start - start % 3 + (start % 3 + 1) % 3
+    a, b = f.ravel(), f.ravel()[end]
+    forward = a < b
+    low, high = np.where(forward, start, end), np.where(forward, end, start)
+    edge = np.unique(np.minimum(a, b) * n_v + np.maximum(a, b), return_inverse=True)[1].reshape(-1)
+    group = np.unique(edge * n_f + np.repeat(shell, 3), return_inverse=True)[1].reshape(-1)
+    # n-th forward face of an edge belongs to its n-th backward face
+    order = np.lexsort((forward, group))
+    key = (group * 2 + forward)[order]
+    first = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+    rank = np.empty(len(key), dtype=np.int64)
+    rank[order] = np.arange(len(key)) - np.repeat(first, np.diff(np.r_[first, len(key)]))
+    pair = group * (int(rank.max()) + 1) + rank
+    _p, fi, bi = np.intersect1d(pair[forward], pair[~forward], assume_unique=True, return_indices=True)
+    fi, bi = np.flatnonzero(forward)[fi], np.flatnonzero(~forward)[bi]
+    x = np.concatenate((low[fi], high[fi]))
+    y = np.concatenate((low[bi], high[bi]))
+    label = np.arange(n_f * 3)
+    while True:
+        m = np.minimum(label[x], label[y])
+        if np.array_equal(label[x], label[y]):
+            return label
+        np.minimum.at(label, x, m)
+        np.minimum.at(label, y, m)
+        label = label[label]
+
+
+_VERTEX_STEP = np.array([0.8191725134, 0.6710436067, 0.5497004779])
+
+
+def prepare_print_mesh(verts: np.ndarray, faces: np.ndarray, thickness_mm: float = 0.0, seed: int = 0) -> Tuple[np.ndarray, np.ndarray]:
     """
     Weld seams, orient every connected shell outward and, when `thickness_mm` > 0,
     give open single-sided shells (skirts, hatches, shields) a real wall thickness.
@@ -184,12 +223,11 @@ def prepare_print_mesh(verts: np.ndarray, faces: np.ndarray, thickness_mm: float
     _u, keep = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
     faces = faces[np.sort(keep)]
 
-    # Give every shell its own copy of the vertices it uses
     faces, shell = _face_shells(faces, n_v)
-    keys = np.repeat(shell, 3) * n_v + faces.ravel().astype(np.int64)
-    uniq, inverse = np.unique(keys, return_inverse=True)
-    _s, labels = np.unique(uniq // n_v, return_inverse=True)
-    verts = verts[uniq % n_v]
+    corner = _join_corners(faces, shell, n_v)
+    _c, first, inverse = np.unique(corner, return_index=True, return_inverse=True)
+    _s, labels = np.unique(shell[first // 3], return_inverse=True)
+    verts = verts[faces.ravel()[first]]
     faces = inverse.reshape(-1, 3).astype(np.uint32)
     n_v = len(verts)
     face_lab = labels[faces[:, 0]]
@@ -206,6 +244,12 @@ def prepare_print_mesh(verts: np.ndarray, faces: np.ndarray, thickness_mm: float
     flip = shell_vol[face_lab] < 0.0
     faces = faces.copy()
     faces[flip] = faces[flip][:, [0, 2, 1]]
+
+    # Slicers match edges by position and mix up faces that share an edge exactly without belonging
+    # together, so every vertex is moved by its own few thousandths of a millimetre.
+    n = seed * 1000003 + np.arange(n_v) + 1
+    nudge = (np.outer(n, _VERTEX_STEP) % 1.0 - 0.5) * 0.01
+    verts = (verts + nudge).astype(np.float32)
 
     if thickness_mm <= 0.05:
         return verts, faces
@@ -318,6 +362,72 @@ def _rot_y(deg: float) -> np.ndarray:
     return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=np.float32)
 
 
+def _group(n: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Label 0..n-1 by connected groups, given the links a[i]-b[i]."""
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for x, y in zip(a.tolist(), b.tolist()):
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            parent[ry] = rx
+    return np.unique([find(i) for i in range(n)], return_inverse=True)[1].reshape(-1)
+
+
+def _lay_out_pieces(
+    meshes: List[Tuple[str, np.ndarray, np.ndarray]], gap_mm: float = 3.0
+) -> List[Tuple[str, np.ndarray, np.ndarray]]:
+    """
+    Accessories sit all over the vehicle, so most of them would hang in the air. Put every loose
+    piece (bodies that touch each other) on the plate and lay the pieces out next to each other.
+    """
+    ofs = np.cumsum([0] + [len(v) for _n, v, _f in meshes])
+    verts = np.vstack([v for _n, v, _f in meshes])
+    faces = np.vstack([f.astype(np.int64) + o for (_n, _v, f), o in zip(meshes, ofs)])
+    if len(faces) == 0:
+        return meshes
+    used, inv = np.unique(faces, return_inverse=True)
+    faces = inv.reshape(-1, 3)
+    verts = verts[used]
+    # Bodies: triangles that share a vertex position
+    same = np.unique(verts, axis=0, return_inverse=True)[1].reshape(-1)
+    fs = same[faces]
+    body = _group(int(same.max()) + 1, np.concatenate((fs[:, 0], fs[:, 0])), np.concatenate((fs[:, 1], fs[:, 2])))[same]
+    n_b = int(body.max()) + 1
+    lo, hi = np.full((n_b, 3), np.inf), np.full((n_b, 3), -np.inf)
+    np.minimum.at(lo, body, verts)
+    np.maximum.at(hi, body, verts)
+    # Pieces: bodies whose boxes touch
+    links = [np.nonzero(((lo <= hi[i] + 0.05) & (hi >= lo[i] - 0.05)).all(axis=1))[0] for i in range(n_b)]
+    src = np.repeat(np.arange(n_b), [len(k) for k in links])
+    piece = _group(n_b, src, np.concatenate(links))
+    n_p = int(piece.max()) + 1
+    plo, phi = np.full((n_p, 3), np.inf), np.full((n_p, 3), -np.inf)
+    np.minimum.at(plo, piece, lo)
+    np.maximum.at(phi, piece, hi)
+
+    # Rows of roughly equal length, deepest pieces first
+    size = phi - plo
+    row_len = max(math.sqrt(float(((size[:, 0] + gap_mm) * (size[:, 1] + gap_mm)).sum())) * 1.2, float(size[:, 0].max()))
+    shift = np.zeros((n_p, 3))
+    x = y = depth = 0.0
+    for p in np.argsort(-size[:, 1], kind="stable"):
+        if x > 0 and x + size[p, 0] > row_len:
+            x, y, depth = 0.0, y + depth + gap_mm, 0.0
+        shift[p] = (x - plo[p, 0], y - plo[p, 1], -plo[p, 2])
+        x += size[p, 0] + gap_mm
+        depth = max(depth, float(size[p, 1]))
+    vert_piece = piece[body]
+    verts = (verts + shift[vert_piece]).astype(np.float32)
+    face_piece = vert_piece[faces[:, 0]]
+    return [(f"piece_{p + 1}", verts, faces[face_piece == p].astype(np.uint32)) for p in range(n_p)]
+
+
 def _transform_to_print_space(
     meshes: List[Tuple[str, np.ndarray, np.ndarray]],
     scale_mm_per_m: float,
@@ -325,20 +435,23 @@ def _transform_to_print_space(
     ground_on_plate: bool = True,
     extra_rot: Optional[np.ndarray] = None,
     solidify_mm: float = 0.0,
+    separate: bool = False,
 ) -> Tuple[List[Tuple[str, np.ndarray, np.ndarray]], dict]:
     if not meshes:
         return [], {"length_mm": 0, "width_mm": 0, "height_mm": 0, "triangles": 0, "scale_mm_per_m": scale_mm_per_m}
 
     transformed = []
-    for name, verts, faces in meshes:
+    for i, (name, verts, faces) in enumerate(meshes):
         v = verts * scale_mm_per_m
         if z_up:
             # (x, y, z) -> (x, -z, y) so Z is up, X is forward, Y is right
             v = np.column_stack((v[:, 0], -v[:, 2], v[:, 1])).astype(np.float32)
         if extra_rot is not None:
             v = (v @ extra_rot.T).astype(np.float32)
-        v, faces = prepare_print_mesh(v, faces, solidify_mm)
+        v, faces = prepare_print_mesh(v, faces, solidify_mm, seed=i)
         transformed.append((name, v, faces))
+    if separate and z_up and ground_on_plate:
+        transformed = _lay_out_pieces(transformed)
 
     all_t = np.vstack([m[1] for m in transformed])
     tmin = all_t.min(axis=0)
@@ -486,7 +599,7 @@ def export_model(
             ("kanone", "03_kanone.stl", _rot_y(-45.0) if (z_up and tilt_barrel_45) else None, "45°-Ausrichtung mit Tree-Supports für perfekt rundes, stabiles Rohr."),
             ("laufwerk_links", "04_laufwerk_links.stl", _rot_x(90.0) if (z_up and flat_tracks) else None, "Flach auf Innenseite gelegt (Außenseite nach oben = scharfe Laufrollen!)."),
             ("laufwerk_rechts", "05_laufwerk_rechts.stl", _rot_x(-90.0) if (z_up and flat_tracks) else None, "Flach auf Innenseite gelegt (Außenseite nach oben = scharfe Laufrollen!)."),
-            ("zubehoer", "06_zubehoer.stl", None, "Kleinteile (MGs, Luken, Details) mit feinster Schichthöhe separat drucken."),
+            ("zubehoer", "06_zubehoer.stl", None, "Kleinteile (MGs, Luken, Details) liegen einzeln auf dem Druckbett, mit feinster Schichthöhe separat drucken."),
         ]
 
         zbuf = io.BytesIO()
@@ -513,6 +626,7 @@ def export_model(
                     ground_on_plate=ground_on_plate,
                     extra_rot=rot,
                     solidify_mm=part_sol,
+                    separate=key == "zubehoer",
                 )
                 stl_bytes = _pack_binary_stl(f"{model.name}_{key}", prep_m, st)
                 zf.writestr(fname, stl_bytes)
@@ -529,7 +643,7 @@ def export_model(
                 "Empfohlene Slicer-Einstellungen (Bambu Studio / OrcaSlicer / PrusaSlicer / Cura):",
                 "  - Einmal 'Modell reparieren / Non-Manifold korrigieren' ausführen",
                 "  - 'Dünne Wände erkennen' (Detect Thin Walls) aktivieren",
-                "  - Tree / Organic Supports nutzen (leicht entfernbar, kaum Narben)",
+                "  - Stützstrukturen einschalten: Tree / Organic Supports (leicht entfernbar, kaum Narben)",
                 "  - FDM: 0.12 mm Schichthöhe (oder 0.08 mm für 1:72) | Resin: 0.03-0.05 mm",
                 "  - Einzelteile nach dem Druck mit Sekundenkleber (CA) zusammenkleben (Turm lose lassen zum Drehen!).",
             ]
