@@ -323,13 +323,18 @@ export function preparePrintMesh(soup, thicknessMm = 0, seed = 0) {
 
 /**
  * Accessories sit all over the vehicle, so most of them would hang in the air. Put every loose
- * piece (bodies that touch each other) on the plate and lay the pieces out next to each other.
+ * piece on the plate and lay the pieces out next to each other. A piece is what touches each other
+ * or, with byUnit, all groups with the same unit (such as everything on one turret).
  */
-export function layOutPieces(groups, gapMm = 3) {
+export function layOutPieces(groups, byUnit = false, gapMm = 3) {
   const total = groups.reduce((a, g) => a + g.verts.length, 0);
   const soup = new Float32Array(total);
   let ofs = 0;
-  for (const g of groups) { soup.set(g.verts, ofs); ofs += g.verts.length; }
+  const unitOf = []; // per triangle
+  for (const g of groups) {
+    soup.set(g.verts, ofs); ofs += g.verts.length;
+    if (byUnit) for (let t = 0; t < g.verts.length / 9; t++) unitOf.push(g.unit ?? -1);
+  }
   const nT = total / 9;
   if (!nT) return groups;
 
@@ -362,8 +367,14 @@ export function layOutPieces(groups, gapMm = 3) {
   const bodies = [...boxes.values()].sort((a, b) => a.lo[0] - b.lo[0]);
   const near = 0.05;
   const joined = union(bodies.length);
+  const firstOfUnit = new Map();
   for (let i = 0; i < bodies.length; i++) {
     const a = bodies[i];
+    if (byUnit) {
+      const u = unitOf[a.tris[0]];
+      if (firstOfUnit.has(u)) joined.join(firstOfUnit.get(u), i); else firstOfUnit.set(u, i);
+      continue;
+    }
     for (let j = i + 1; j < bodies.length && bodies[j].lo[0] <= a.hi[0] + near; j++) {
       const b = bodies[j];
       if (a.lo[1] <= b.hi[1] + near && b.lo[1] <= a.hi[1] + near && a.lo[2] <= b.hi[2] + near && b.lo[2] <= a.hi[2] + near) joined.join(i, j);
@@ -394,7 +405,54 @@ export function layOutPieces(groups, gapMm = 3) {
   });
 }
 
-function transformForPrint(groups, scaleMmPerM, zUp, groundOnPlate, extraRotEuler = null, solidifyMm = 0, separate = false) {
+/** Area and outline length of the cross-section of a triangle soup at height z. */
+function section(soup, tris, z) {
+  let area = 0, length = 0;
+  for (const t of tris) {
+    let sx = 0, sy = 0, ex = 0, ey = 0, hit = false;
+    for (let k = 0; k < 3; k++) {
+      const a = t * 9 + k * 3, b = t * 9 + ((k + 1) % 3) * 3;
+      const da = soup[a + 2] - z, db = soup[b + 2] - z;
+      if ((da < 0) === (db < 0)) continue;
+      hit = true;
+      const q = da / (da - db), x = soup[a] + (soup[b] - soup[a]) * q, y = soup[a + 1] + (soup[b + 1] - soup[a + 1]) * q;
+      if (da < 0) { sx = x; sy = y; } else { ex = x; ey = y; }
+    }
+    if (hit) { area += sx * ey - ex * sy; length += Math.hypot(ex - sx, ey - sy); }
+  }
+  return { area: Math.abs(area) / 2, length: Math.max(length, 1e-9) };
+}
+
+/**
+ * Pieces that stand on a thin edge or a tiny knob do not stick to the plate, and slicers refuse
+ * them. Press the lowest fraction of a millimetre flat until there is something to stand on.
+ */
+function flattenBase(groups) {
+  const b = computeBounds(groups);
+  if (!Number.isFinite(b.minZ)) return;
+  const limit = Math.min(0.6, 0.15 * (b.maxZ - b.minZ));
+  const low = groups.map((g) => {
+    const tris = [];
+    for (let i = 0; i < g.verts.length; i += 9) {
+      if (Math.min(g.verts[i + 2], g.verts[i + 5], g.verts[i + 8]) < b.minZ + limit + 0.11) tris.push(i / 9);
+    }
+    return tris;
+  });
+  const foot = (b.maxX - b.minX) * (b.maxY - b.minY);
+  let cut = limit, printable = false;
+  for (const d of [0, 0.1, 0.2, 0.3, 0.45, 0.6]) {
+    if (d > limit) break;
+    let area = 0, length = 0;
+    groups.forEach((g, i) => { const s = section(g.verts, low[i], b.minZ + d + 0.1); area += s.area; length += s.length; });
+    if (area < 0.5 || (2 * area) / length < 0.4) continue;
+    if (!printable) { cut = d; printable = true; }
+    if (area >= 0.02 * foot) { cut = d; break; }
+  }
+  if (cut <= 0) return;
+  for (const g of groups) for (let i = 2; i < g.verts.length; i += 3) g.verts[i] = Math.max(g.verts[i], b.minZ + cut) - b.minZ - cut;
+}
+
+function transformForPrint(groups, scaleMmPerM, zUp, groundOnPlate, extraRotEuler = null, solidifyMm = 0, { separate = false, byUnit = false, flatBase = false } = {}) {
   if (!groups.length) return { groups: [], stats: { length_mm: 0, width_mm: 0, height_mm: 0, triangles: 0 } };
 
   const rotMat = extraRotEuler ? new THREE.Matrix4().makeRotationFromEuler(extraRotEuler) : null;
@@ -413,10 +471,14 @@ function transformForPrint(groups, scaleMmPerM, zUp, groundOnPlate, extraRotEule
       dst[i] = tmp.x; dst[i + 1] = tmp.y; dst[i + 2] = tmp.z;
     }
     const prepared = preparePrintMesh(dst, solidifyMm, gi);
-    return { name: g.name, verts: prepared, triCount: prepared.length / 9 };
+    return { name: g.name, unit: g.entry?.turretIdx, verts: prepared, triCount: prepared.length / 9 };
   });
 
-  if (separate && zUp && groundOnPlate) outGroups = layOutPieces(outGroups);
+  if (zUp && groundOnPlate) {
+    if (separate) outGroups = layOutPieces(outGroups, byUnit);
+    // Laid out pieces stand on their own, everything else has one common base
+    if (flatBase) { if (separate) outGroups.forEach((g) => flattenBase([g])); else flattenBase(outGroups); }
+  }
 
   const b = computeBounds(outGroups);
   if (groundOnPlate && Number.isFinite(b.minX)) {
@@ -501,6 +563,8 @@ function packObj(label, groups, stats) {
   return new TextEncoder().encode(lines.join('\n') + '\n');
 }
 
+const severalTurrets = (groups) => new Set(groups.map((g) => g.entry.turretIdx ?? -1)).size > 1;
+
 export function exportSceneClientSide({
   modelName,
   partEntries,
@@ -549,7 +613,11 @@ export function exportSceneClientSide({
     const lines = [`Armor Foundry — 6-Teile 3D-Druck-Bausatz (${modelName})`, ''];
     for (const [key, fname, rot] of spec) {
       if (!buckets[key].length) continue;
-      const p = transformForPrint(buckets[key], scaleMmPerM, zUp, groundOnPlate, rot, solidifyMm, key === 'zubehoer');
+      const p = transformForPrint(buckets[key], scaleMmPerM, zUp, groundOnPlate, rot, solidifyMm, {
+        separate: key === 'zubehoer' || key === 'kanone' || (key === 'turm' && severalTurrets(buckets.turm)),
+        byUnit: key === 'turm',
+        flatBase: true,
+      });
       files[fname] = packBinaryStl(`${modelName}_${key}`, p.groups, p.stats);
       lines.push(`- ${fname}: ${p.stats.length_mm} x ${p.stats.width_mm} x ${p.stats.height_mm} mm (${p.stats.triangles} Dreiecke)`);
     }
@@ -567,7 +635,9 @@ export function exportSceneClientSide({
     const hullRaw = extractWorldTriangles(partEntries, hiddenParts, (e) => !e.inTurret);
     const turretRaw = extractWorldTriangles(partEntries, hiddenParts, (e) => !!e.inTurret);
     const hullP = transformForPrint(hullRaw, scaleMmPerM, zUp, groundOnPlate, null, solidifyMm);
-    const turretP = transformForPrint(turretRaw, scaleMmPerM, zUp, groundOnPlate, null, solidifyMm);
+    const turretP = transformForPrint(turretRaw, scaleMmPerM, zUp, groundOnPlate, null, solidifyMm, {
+      separate: severalTurrets(turretRaw), byUnit: true, flatBase: true,
+    });
 
     const files = {};
     if (hullP.groups.length) files[`${modelName}_wanne.stl`] = packBinaryStl(`${modelName}_wanne`, hullP.groups, hullP.stats);

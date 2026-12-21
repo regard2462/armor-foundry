@@ -741,6 +741,13 @@ def api_vehicle_mat_texture(category: str, filename: str):
     return Response(png, mimetype="image/png", headers={"Cache-Control": "no-cache"})
 
 
+def _read_angle(value):
+    """One angle for all turrets/guns or {node index: angle}."""
+    if isinstance(value, dict):
+        return {int(k): float(v) for k, v in value.items()}
+    return float(value or 0.0)
+
+
 @app.route("/api/vehicle/<category>/<path:filename>/export", methods=["POST"])
 def api_vehicle_export(category: str, filename: str):
     game_root, _cdir, full = safe_asset_path(category, filename)
@@ -759,8 +766,8 @@ def api_vehicle_export(category: str, filename: str):
     ground = bool(body.get("ground_on_plate", True))
     hidden_parts = set(body.get("hidden_parts") or [])
     apply_pose = bool(body.get("apply_pose", True))
-    turret_yaw = float(body.get("turret_yaw", 0.0)) if apply_pose else 0.0
-    gun_pitch = float(body.get("gun_pitch", 0.0)) if apply_pose else 0.0
+    turret_yaw = _read_angle(body.get("turret_yaw")) if apply_pose else 0.0
+    gun_pitch = _read_angle(body.get("gun_pitch")) if apply_pose else 0.0
     wheel_spin = float(body.get("wheel_spin", 0.0)) if apply_pose else 0.0
     solidify_mm = float(body.get("solidify_mm", 0.8))
     flat_tracks = bool(body.get("flat_tracks", True))

@@ -176,7 +176,8 @@ const GUN_RE = /^bone_gun(_\d+)?$/i;
 const WHEEL_RE = /^(bone_)?wheel_[lr]_(\d+|front|back|drive|idler|top_\d+)$/i;
 
 function classifyRigNodes(skel) {
-  const res = { turret: [], gun: [], wheel: [] };
+  // turret_sub: turrets on top of another turret; they turn along with it and can be turned on their own
+  const res = { turret: [], turret_sub: [], gun: [], wheel: [] };
   if (!skel) return res;
   const hasAncestorMatch = (idx, re) => {
     let cur = skel.nodes[idx].parent;
@@ -193,7 +194,7 @@ function classifyRigNodes(skel) {
   for (const n of skel.nodes) {
     const low = n.name.toLowerCase();
     if (TURRET_RE.test(low)) {
-      if (!hasAncestorMatch(n.idx, TURRET_RE)) res.turret.push(n.idx);
+      (hasAncestorMatch(n.idx, TURRET_RE) ? res.turret_sub : res.turret).push(n.idx);
     } else if (GUN_RE.test(low)) {
       if (!hasAncestorMatch(n.idx, GUN_RE)) res.gun.push(n.idx);
     } else if (WHEEL_RE.test(low)) {
@@ -512,6 +513,19 @@ function usable(verts, i) {
   return Math.abs(verts[i * 3]) < 1e5 && Math.abs(verts[i * 3 + 1]) < 1e5 && Math.abs(verts[i * 3 + 2]) < 1e5;
 }
 
+/** Length of the zlib stream at the start of src: it ends with the checksum of its content. */
+function zlibEnd(src, data) {
+  let a = 1, b = 0;
+  for (let i = 0; i < data.length;) {
+    for (const stop = Math.min(i + 3800, data.length); i < stop; i++) { a += data[i]; b += a; }
+    a %= 65521; b %= 65521;
+  }
+  for (let p = 2; p + 4 <= src.length; p++) {
+    if (src[p] === b >> 8 && src[p + 1] === (b & 255) && src[p + 2] === a >> 8 && src[p + 3] === (a & 255)) return p + 4;
+  }
+  throw new Error('Beschädigte zlib-Vertexdaten.');
+}
+
 /** Read a MatVData block. Blocks below 2 KB are stored uncompressed by the exporter. */
 async function readMatVData(r, hdrField, flag) {
   if (hdrField >>> 29 === 6) return new MatVData(await decompressDagorBlock(r), flag, hdrField & 0x1fffffff);
@@ -527,7 +541,14 @@ async function readMatVData(r, hdrField, flag) {
     r.seek(used, 1);
     return mvd;
   }
-  if (hdrField >>> 31) throw new Error('Altes, nicht unterstütztes Modellformat (zlib-Vertexdaten).');
+  if (hdrField >>> 31) {
+    // Even older models: the header size is negative, a zlib stream without a stored length follows
+    const src = r.u8arr.subarray(r.tell());
+    let data;
+    try { data = fflate.unzlibSync(src); } catch (e) { throw new Error(`Beschädigte zlib-Vertexdaten: ${e.message}`); }
+    r.seek(zlibEnd(src, data), 1);
+    return new MatVData(new BinReader(data), flag, -(hdrField | 0));
+  }
   const start = r.tell();
   const mvd = new MatVData(new BinReader(r.u8arr.subarray(start)), flag, hdrField);
   const hdrSz = mvd.gvHeaders.length ? mvd.vdStartOfs : hdrField;

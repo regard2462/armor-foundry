@@ -30,6 +30,7 @@
 2. Browsers refuse folders inside `C:\Program Files`. If your game is installed there, use drag & drop or copy the `.grp` files somewhere else first.
 3. Pick a vehicle, set the scale and export. Aircraft and helicopters packed in `air.grp` / `heliaircrafts.grp` are listed individually.
 4. Community models work too: unpack the `.zip` and drop its folder onto the page. The models belong to their authors, so check their terms before sharing prints or files.
+5. Vehicles with several turrets: pick a turret in the “Rigging” tab (or next to the turret slider) to turn it and raise its guns on its own.
 
 ## Hosting on GitHub Pages (No Download for Users!)
 

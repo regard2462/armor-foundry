@@ -71,8 +71,10 @@ const state = {
   turretEnabled: true,
   gunEnabled: true,
   wheelsEnabled: true,
-  turretYawDeg: 0,
-  gunPitchDeg: 0,
+  turretYaw: new Map(), // skeleton node -> degrees
+  gunPitch: new Map(),
+  turretChoice: 'all', // or the skeleton node of one turret
+  turretList: [],
   wheelSpinDeg: 0,
   autoTurret: false,
   autoWheels: false,
@@ -173,6 +175,9 @@ const els = {
   chkRigEnabled: $('chkRigEnabled'),
   rigControlsBody: $('rigControlsBody'),
   chkTurretEnabled: $('chkTurretEnabled'),
+  turretSelect: $('turretSelect'),
+  quickTurretSelect: $('quickTurretSelect'),
+  turretSelectCard: $('turretSelectCard'),
   sliderTurretYaw: $('sliderTurretYaw'),
   valTurretYaw: $('valTurretYaw'),
   chkAutoTurret: $('chkAutoTurret'),
@@ -490,12 +495,9 @@ function computeRigSigns() {
 function applyRigPose() {
   if (!state.skelGroups.length) return;
   const active = state.rigEnabled;
-  const turretYawRad = active && state.turretEnabled ? THREE.MathUtils.degToRad(state.turretYawDeg) : 0;
-  const gunPitchRad = active && state.gunEnabled ? THREE.MathUtils.degToRad(state.gunPitchDeg) : 0;
+  const angle = (on, map, i) => (active && on ? THREE.MathUtils.degToRad(map.get(i) || 0) : 0);
   const wheelSpinRad = active && state.wheelsEnabled ? THREE.MathUtils.degToRad(-state.wheelSpinDeg) : 0;
 
-  const turretSet = new Set(state.rigNodes.turret || []);
-  const gunSet = new Set(state.rigNodes.gun || []);
   const wheelSet = new Set(state.rigNodes.wheel || []);
 
   for (let i = 0; i < state.skelGroups.length; i++) {
@@ -505,11 +507,13 @@ function applyRigPose() {
 
     _tmpMat.copy(base);
     const sign = state.skelSigns[i] || { yaw: 1, wheel: 1 };
-    if (turretSet.has(i) && Math.abs(turretYawRad) > 1e-6) {
+    const turretYawRad = angle(state.turretEnabled, state.turretYaw, i);
+    const gunPitchRad = angle(state.gunEnabled, state.gunPitch, i);
+    if (Math.abs(turretYawRad) > 1e-6) {
       _tmpRot.makeRotationY(turretYawRad * sign.yaw);
       _tmpMat.multiply(_tmpRot);
     }
-    if (gunSet.has(i) && Math.abs(gunPitchRad) > 1e-6) {
+    if (Math.abs(gunPitchRad) > 1e-6) {
       _tmpRot.makeRotationZ(gunPitchRad);
       _tmpMat.multiply(_tmpRot);
     }
@@ -524,6 +528,84 @@ function applyRigPose() {
   }
 }
 
+/** Nearest turret that carries this skeleton node (or the node itself), -1 if there is none. */
+function turretOfNode(i, turrets) {
+  for (let k = 0; i >= 0 && k < 64; k++) {
+    if (turrets.includes(i)) return i;
+    i = state.skelGroups.indexOf(state.skelGroups[i].parent);
+  }
+  return -1;
+}
+
+const allTurrets = () => [...(state.rigNodes.turret || []), ...(state.rigNodes.turret_sub || [])];
+// Turrets on top of another one turn along with it anyway
+const chosenTurrets = () => (state.turretChoice === 'all' ? state.rigNodes.turret || [] : [state.turretChoice]);
+const chosenGuns = () => (state.rigNodes.gun || [])
+  .filter((g) => state.turretChoice === 'all' || turretOfNode(g, allTurrets()) === state.turretChoice);
+
+/** Sliders and numbers follow the chosen turret; "…" if several differ. */
+function showChosenPose() {
+  const show = (nodes, map, sliders, labels) => {
+    const values = [...new Set(nodes.map((i) => map.get(i) || 0))];
+    for (const s of sliders) s.value = String(values.length === 1 ? values[0] : 0);
+    for (const l of labels) l.textContent = values.length > 1 ? '…' : `${values[0] || 0}°`;
+  };
+  show(chosenTurrets(), state.turretYaw, [els.sliderTurretYaw, els.quickTurretYaw], [els.valTurretYaw, els.quickTurretVal]);
+  const guns = chosenGuns();
+  show(guns, state.gunPitch, [els.sliderGunPitch], [els.valGunPitch]);
+  els.sliderGunPitch.disabled = !state.gunEnabled || !guns.length;
+}
+
+/** List the turrets of the model, largest first, each with its place on the vehicle. */
+function findTurrets() {
+  const saved = state.rigEnabled;
+  state.rigEnabled = false;
+  applyRigPose();
+  vehicleRoot.updateMatrixWorld(true);
+  const turrets = allTurrets();
+  const boxes = new Map(turrets.map((i) => [i, new THREE.Box3()]));
+  const whole = new THREE.Box3();
+  for (const [name, entry] of state.partEntries) {
+    if (state.hiddenParts.has(name)) continue;
+    const box = new THREE.Box3().setFromObject(entry.mesh);
+    whole.union(box);
+    if (entry.skinned) continue;
+    const i = turretOfNode(state.skelGroups.indexOf(entry.mesh.parent), turrets);
+    if (i >= 0) boxes.get(i).union(box);
+  }
+  const size = whole.getSize(new THREE.Vector3()), centre = whole.getCenter(new THREE.Vector3());
+  state.turretList = turrets.filter((i) => !boxes.get(i).isEmpty()).map((i) => {
+    const s = boxes.get(i).getSize(new THREE.Vector3());
+    const p = new THREE.Vector3().setFromMatrixPosition(state.skelGroups[i].matrixWorld).sub(centre);
+    const place = [];
+    if (Math.abs(p.x) > size.x * 0.08) place.push(p.x > 0 ? 'pos_front' : 'pos_rear');
+    if (Math.abs(p.z) > size.z * 0.08) place.push(p.z > 0 ? 'pos_right' : 'pos_left');
+    return { idx: i, volume: s.x * s.y * s.z, place };
+  }).sort((a, b) => b.volume - a.volume);
+  state.rigEnabled = saved;
+  applyRigPose();
+  const several = state.turretList.length > 1;
+  if (!several) state.turretChoice = 'all';
+  else if (!state.turretList.some((x) => x.idx === state.turretChoice)) state.turretChoice = state.turretList[0].idx;
+}
+
+function renderTurretChoice() {
+  const several = state.turretList.length > 1;
+  els.turretSelectCard.classList.toggle('hidden', !several);
+  els.quickTurretSelect.classList.toggle('hidden', !several);
+  for (const sel of [els.turretSelect, els.quickTurretSelect]) {
+    sel.innerHTML = '';
+    state.turretList.forEach((x, n) => {
+      const place = x.place.map((k) => t(k)).join(' ');
+      const label = n === 0 ? t('turret_main') : t('turret_n', { n: n + 1 }) + (place ? ` (${place})` : '');
+      sel.appendChild(new Option(label, String(x.idx)));
+    });
+    sel.appendChild(new Option(t('turret_all'), 'all'));
+    sel.value = String(state.turretChoice);
+  }
+  showChosenPose();
+}
+
 const clock = new THREE.Clock();
 let turretAnimTime = 0;
 
@@ -534,11 +616,9 @@ function animate() {
   if (state.rigEnabled && state.currentVehicle) {
     if (state.autoTurret && state.turretEnabled) {
       turretAnimTime += dt;
-      state.turretYawDeg = Math.round(Math.sin(turretAnimTime * 0.7) * 55);
-      els.sliderTurretYaw.value = String(state.turretYawDeg);
-      els.valTurretYaw.textContent = `${state.turretYawDeg}°`;
-      els.quickTurretYaw.value = String(state.turretYawDeg);
-      els.quickTurretVal.textContent = `${state.turretYawDeg}°`;
+      const deg = Math.round(Math.sin(turretAnimTime * 0.7) * 55);
+      for (const i of chosenTurrets()) state.turretYaw.set(i, deg);
+      showChosenPose();
       poseDirty = true;
     }
     if (state.autoWheels && state.wheelsEnabled) {
@@ -821,15 +901,14 @@ function clearScene() {
   state.skelGroups = [];
   state.skelBaseMatrices = [];
   state.skelSigns = [];
+  state.turretList = [];
   state.rigNodes = { turret: [], gun: [], wheel: [] };
 }
 
 function resetPoseValues() {
-  state.turretYawDeg = 0; state.gunPitchDeg = 0; state.wheelSpinDeg = 0;
+  state.turretYaw.clear(); state.gunPitch.clear(); state.wheelSpinDeg = 0;
   state.autoTurret = false; state.autoWheels = false;
-  els.sliderTurretYaw.value = '0'; els.valTurretYaw.textContent = '0°';
-  els.quickTurretYaw.value = '0'; els.quickTurretVal.textContent = '0°';
-  els.sliderGunPitch.value = '0'; els.valGunPitch.textContent = '0°';
+  showChosenPose();
   els.sliderWheelSpin.value = '0'; els.valWheelSpin.textContent = '0°';
   els.chkAutoTurret.checked = false; els.chkAutoWheels.checked = false;
 }
@@ -1052,6 +1131,7 @@ function mountParsedModel(vehicle, parsed, embMats, loadMs) {
       category: part.category,
       skinned: part.skinned,
       inTurret: part.in_turret,
+      turretIdx: turretOfNode(part.node_idx, state.rigNodes.turret || []),
       matKey: part.mat_key || '',
     });
   }
@@ -1084,6 +1164,7 @@ function mountParsedModel(vehicle, parsed, embMats, loadMs) {
   loadServerTextures(vehicle, parsed, state.paintId);
   updateViewportHud(vehicle, parsed, loadMs);
   populateLodAndVariant(parsed);
+  findTurrets();
   updateRigSummary();
   renderPartsList();
   updatePrintDimensions();
@@ -1236,6 +1317,7 @@ function updateRigSummary() {
   els.rigSummary.textContent = t('rig_summary', { t: tCount, g: gCount, w: wCount });
   els.vpTurretQuick.classList.toggle('hidden', tCount === 0);
   els.vpTurretDiv.classList.toggle('hidden', tCount === 0);
+  renderTurretChoice();
 }
 
 function getVisibleWorldBox(precise = false) {
@@ -1394,7 +1476,7 @@ async function exportCurrentModel() {
   await new Promise((r) => setTimeout(r, 30)); // let the label paint before the heavy work
 
   const usePose = els.chkApplyPose.checked && state.rigEnabled;
-  const savedPose = [state.rigEnabled, state.turretYawDeg, state.gunPitchDeg];
+  const savedPose = [state.rigEnabled, state.turretYaw, state.gunPitch];
   let poseChanged = false;
   const fmt = state.exportFormat;
   try {
@@ -1427,8 +1509,8 @@ async function exportCurrentModel() {
         ground_on_plate: els.chkGround.checked,
         hidden_parts: Array.from(state.hiddenParts),
         apply_pose: usePose,
-        turret_yaw: usePose && state.turretEnabled ? state.turretYawDeg : 0,
-        gun_pitch: usePose && state.gunEnabled ? state.gunPitchDeg : 0,
+        turret_yaw: usePose && state.turretEnabled ? Object.fromEntries(state.turretYaw) : 0,
+        gun_pitch: usePose && state.gunEnabled ? Object.fromEntries(state.gunPitch) : 0,
         wheel_spin: usePose && state.wheelsEnabled ? state.wheelSpinDeg : 0,
         solidify_mm: els.chkSolidify.checked ? (parseFloat(els.solidifyMmInput.value) || 0.8) : 0.0,
         flat_tracks: els.chkFlatTracks.checked,
@@ -1452,8 +1534,8 @@ async function exportCurrentModel() {
       poseChanged = true;
       if (!usePose) state.rigEnabled = false;
       // Separate parts are laid out for printing, so a turned turret or raised gun would tilt them
-      if (fmt === 'kit_zip' || fmt === 'split_zip') state.turretYawDeg = 0;
-      if (fmt === 'kit_zip') state.gunPitchDeg = 0;
+      if (fmt === 'kit_zip' || fmt === 'split_zip') state.turretYaw = new Map();
+      if (fmt === 'kit_zip') state.gunPitch = new Map();
       applyRigPose();
       vehicleRoot.updateMatrixWorld(true);
       const res = exportSceneClientSide({
@@ -1484,7 +1566,7 @@ async function exportCurrentModel() {
     showToast(t('toast_export_failed', { msg: err.message }), true);
   } finally {
     if (poseChanged) {
-      [state.rigEnabled, state.turretYawDeg, state.gunPitchDeg] = savedPose;
+      [state.rigEnabled, state.turretYaw, state.gunPitch] = savedPose;
       applyRigPose();
     }
     els.btnExport.disabled = !state.currentHeader;
@@ -1676,11 +1758,8 @@ els.chkRigEnabled.addEventListener('change', () => {
 function setTurretYaw(deg) {
   state.autoTurret = false;
   els.chkAutoTurret.checked = false;
-  state.turretYawDeg = deg;
-  els.sliderTurretYaw.value = String(deg);
-  els.valTurretYaw.textContent = `${deg}°`;
-  els.quickTurretYaw.value = String(deg);
-  els.quickTurretVal.textContent = `${deg}°`;
+  for (const i of chosenTurrets()) state.turretYaw.set(i, deg);
+  showChosenPose();
   applyRigPose();
   updatePrintDimensions();
 }
@@ -1693,15 +1772,22 @@ els.chkTurretEnabled.addEventListener('change', () => {
 });
 els.sliderTurretYaw.addEventListener('input', () => setTurretYaw(parseFloat(els.sliderTurretYaw.value)));
 els.quickTurretYaw.addEventListener('input', () => setTurretYaw(parseFloat(els.quickTurretYaw.value)));
+for (const sel of [els.turretSelect, els.quickTurretSelect]) {
+  sel.addEventListener('change', () => {
+    state.turretChoice = sel.value === 'all' ? 'all' : Number(sel.value);
+    renderTurretChoice();
+  });
+}
 els.chkAutoTurret.addEventListener('change', () => { state.autoTurret = els.chkAutoTurret.checked; });
 els.chkGunEnabled.addEventListener('change', () => {
   state.gunEnabled = els.chkGunEnabled.checked;
-  els.sliderGunPitch.disabled = !state.gunEnabled;
+  showChosenPose();
   applyRigPose(); updatePrintDimensions();
 });
 els.sliderGunPitch.addEventListener('input', () => {
-  state.gunPitchDeg = parseFloat(els.sliderGunPitch.value);
-  els.valGunPitch.textContent = `${state.gunPitchDeg}°`;
+  const deg = parseFloat(els.sliderGunPitch.value);
+  for (const i of chosenGuns()) state.gunPitch.set(i, deg);
+  showChosenPose();
   applyRigPose(); updatePrintDimensions();
 });
 els.chkWheelsEnabled.addEventListener('change', () => {

@@ -23,6 +23,7 @@ import numpy as np
 from .grp_parser import (
     MeshPart,
     ParsedModel,
+    Angle,
     compute_posed_world_matrices,
     transform_vertices,
 )
@@ -296,14 +297,18 @@ def solidify_mesh(verts: np.ndarray, faces: np.ndarray, thickness_mm: float) -> 
 def _collect_world_parts(
     model: ParsedModel,
     hidden_parts: Optional[Set[str]] = None,
-    turret_yaw_deg: float = 0.0,
-    gun_pitch_deg: float = 0.0,
+    turret_yaw_deg: Angle = 0.0,
+    gun_pitch_deg: Angle = 0.0,
     wheel_spin_deg: float = 0.0,
 ) -> List[Tuple[MeshPart, np.ndarray]]:
     hidden = hidden_parts or set()
     use_pose = (
         model.skeleton is not None
-        and (abs(turret_yaw_deg) > 1e-4 or abs(gun_pitch_deg) > 1e-4 or abs(wheel_spin_deg) > 1e-4)
+        and any(
+            abs(a) > 1e-4
+            for angle in (turret_yaw_deg, gun_pitch_deg, wheel_spin_deg)
+            for a in (angle.values() if isinstance(angle, dict) else (angle,))
+        )
     )
     posed_wtms = (
         compute_posed_world_matrices(
@@ -380,11 +385,12 @@ def _group(n: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def _lay_out_pieces(
-    meshes: List[Tuple[str, np.ndarray, np.ndarray]], gap_mm: float = 3.0
+    meshes: List[Tuple[str, np.ndarray, np.ndarray]], units: Optional[List[int]] = None, gap_mm: float = 3.0
 ) -> List[Tuple[str, np.ndarray, np.ndarray]]:
     """
     Accessories sit all over the vehicle, so most of them would hang in the air. Put every loose
-    piece (bodies that touch each other) on the plate and lay the pieces out next to each other.
+    piece on the plate and lay the pieces out next to each other. A piece is what touches each
+    other or, with `units`, all meshes with the same unit (such as everything on one turret).
     """
     ofs = np.cumsum([0] + [len(v) for _n, v, _f in meshes])
     verts = np.vstack([v for _n, v, _f in meshes])
@@ -403,9 +409,14 @@ def _lay_out_pieces(
     np.minimum.at(lo, body, verts)
     np.maximum.at(hi, body, verts)
     # Pieces: bodies whose boxes touch
-    links = [np.nonzero(((lo <= hi[i] + 0.05) & (hi >= lo[i] - 0.05)).all(axis=1))[0] for i in range(n_b)]
-    src = np.repeat(np.arange(n_b), [len(k) for k in links])
-    piece = _group(n_b, src, np.concatenate(links))
+    if units is None:
+        links = [np.nonzero(((lo <= hi[i] + 0.05) & (hi >= lo[i] - 0.05)).all(axis=1))[0] for i in range(n_b)]
+        src = np.repeat(np.arange(n_b), [len(k) for k in links])
+        piece = _group(n_b, src, np.concatenate(links))
+    else:
+        unit_of = np.zeros(n_b, dtype=np.int64)
+        unit_of[body] = np.repeat(units, np.diff(ofs))[used]
+        piece = np.unique(unit_of, return_inverse=True)[1].reshape(-1)
     n_p = int(piece.max()) + 1
     plo, phi = np.full((n_p, 3), np.inf), np.full((n_p, 3), -np.inf)
     np.minimum.at(plo, piece, lo)
@@ -428,6 +439,56 @@ def _lay_out_pieces(
     return [(f"piece_{p + 1}", verts, faces[face_piece == p].astype(np.uint32)) for p in range(n_p)]
 
 
+def _flatten_base(meshes: List[Tuple[str, np.ndarray, np.ndarray]]) -> List[Tuple[str, np.ndarray, np.ndarray]]:
+    """
+    Pieces that stand on a thin edge or a tiny knob do not stick to the plate, and slicers refuse
+    them. Press the lowest fraction of a millimetre flat until there is something to stand on.
+    """
+    tris = np.vstack([v[f] for _n, v, f in meshes if len(f)]).astype(np.float64)
+    z0, z1 = tris[..., 2].min(), tris[..., 2].max()
+    limit = min(0.6, 0.15 * (z1 - z0))
+    tris = tris[tris[..., 2].min(axis=1) < z0 + limit + 0.11]
+    p = tris.reshape(-1, 3)
+    foot = np.prod(np.ptp(np.vstack([v for _n, v, _f in meshes])[:, :2], axis=0))
+    cut, printable = limit, False
+    for d in (0.0, 0.1, 0.2, 0.3, 0.45, 0.6):
+        if d > limit or not len(p):
+            break
+        area, length = _section(tris, z0 + d + 0.1)
+        if area < 0.5 or 2 * area / length < 0.4:
+            continue
+        if not printable:
+            cut, printable = d, True
+        if area >= 0.02 * foot:
+            cut = d
+            break
+    if cut <= 0:
+        return meshes
+    out = []
+    for name, v, f in meshes:
+        v = v.copy()
+        v[:, 2] = np.maximum(v[:, 2], np.float32(z0 + cut))
+        out.append((name, v, f))
+    return out
+
+
+def _section(tris: np.ndarray, z: float) -> Tuple[float, float]:
+    """Area and outline length of the cross-section at height z."""
+    d = tris[..., 2] - z
+    hit = (d.min(axis=1) < 0) & (d.max(axis=1) >= 0)
+    t, d = tris[hit], d[hit]
+    start, end = np.zeros((len(t), 2)), np.zeros((len(t), 2))
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        k = (d[:, a] < 0) != (d[:, b] < 0)
+        p = t[k, a, :2] + (t[k, b, :2] - t[k, a, :2]) * (d[k, a] / (d[k, a] - d[k, b]))[:, None]
+        up = d[k, a] < 0
+        idx = np.nonzero(k)[0]
+        start[idx[up]] = p[up]
+        end[idx[~up]] = p[~up]
+    area = abs(float((start[:, 0] * end[:, 1] - end[:, 0] * start[:, 1]).sum())) / 2
+    return area, max(float(np.linalg.norm(end - start, axis=1).sum()), 1e-9)
+
+
 def _transform_to_print_space(
     meshes: List[Tuple[str, np.ndarray, np.ndarray]],
     scale_mm_per_m: float,
@@ -436,6 +497,8 @@ def _transform_to_print_space(
     extra_rot: Optional[np.ndarray] = None,
     solidify_mm: float = 0.0,
     separate: bool = False,
+    units: Optional[List[int]] = None,
+    flat_base: bool = False,
 ) -> Tuple[List[Tuple[str, np.ndarray, np.ndarray]], dict]:
     if not meshes:
         return [], {"length_mm": 0, "width_mm": 0, "height_mm": 0, "triangles": 0, "scale_mm_per_m": scale_mm_per_m}
@@ -450,8 +513,14 @@ def _transform_to_print_space(
             v = (v @ extra_rot.T).astype(np.float32)
         v, faces = prepare_print_mesh(v, faces, solidify_mm, seed=i)
         transformed.append((name, v, faces))
-    if separate and z_up and ground_on_plate:
-        transformed = _lay_out_pieces(transformed)
+    if z_up and ground_on_plate:
+        if separate:
+            transformed = _lay_out_pieces(transformed, units)
+        if flat_base:
+            # Laid out pieces stand on their own, everything else has one common base
+            transformed = [_flatten_base([m])[0] for m in transformed] if separate else _flatten_base(transformed)
+            transformed = [(n, v - (0, 0, v[:, 2].min()), f) for n, v, f in transformed] if separate else transformed
+            transformed = [(n, v.astype(np.float32), f) for n, v, f in transformed]
 
     all_t = np.vstack([m[1] for m in transformed])
     tmin = all_t.min(axis=0)
@@ -550,8 +619,8 @@ def export_model(
     hidden_parts: Optional[Set[str]] = None,
     z_up: bool = True,
     ground_on_plate: bool = True,
-    turret_yaw_deg: float = 0.0,
-    gun_pitch_deg: float = 0.0,
+    turret_yaw_deg: Angle = 0.0,
+    gun_pitch_deg: Angle = 0.0,
     wheel_spin_deg: float = 0.0,
     solidify_mm: float = 0.8,
     flat_tracks: bool = True,
@@ -567,12 +636,24 @@ def export_model(
     if not full_parts:
         raise ValueError("Keine sichtbaren Bauteile zum Exportieren.")
     scale_mm = _compute_scale_mm_per_m(full_parts, scale_ratio, target_length_mm)
+    turrets = set(model.rig_nodes.get("turret", [])) if model.rig_nodes else set()
+
+    def turret_of(part: MeshPart) -> int:
+        """Skeleton node of the turret that carries this part, or -1."""
+        cur, steps = part.node_idx, 0
+        while model.skeleton is not None and cur >= 0 and steps < 64:
+            if cur in turrets:
+                return cur
+            cur, steps = model.skeleton.nodes[cur].parent_idx, steps + 1
+        return -1
+
 
     # -------------------------------------------------------------------------
     # MODE A: 6-Part Bausatz (.ZIP) — Optimal 3D Print Quality!
     # -------------------------------------------------------------------------
     if fmt == "kit_zip":
         neutral_parts = _collect_world_parts(model, hidden_parts=hidden_parts)
+        unit_of: Dict[str, int] = {}
         buckets: Dict[str, List[Tuple[str, np.ndarray, np.ndarray]]] = {
             "wanne": [],
             "turm": [],
@@ -584,6 +665,7 @@ def export_model(
         for part, vw in neutral_parts:
             g = classify_kit_group(part, vw)
             buckets[g].append((part.name, vw, part.faces))
+            unit_of[part.name] = turret_of(part)
 
         # Pieces too small to print on their own go with the accessories
         for key in ("wanne", "turm", "kanone", "laufwerk_links", "laufwerk_rechts"):
@@ -626,7 +708,9 @@ def export_model(
                     ground_on_plate=ground_on_plate,
                     extra_rot=rot,
                     solidify_mm=part_sol,
-                    separate=key == "zubehoer",
+                    separate=key in ("zubehoer", "kanone") or (key == "turm" and len({unit_of[n] for n, _v, _f in raw_m}) > 1),
+                    units=[unit_of[n] for n, _v, _f in raw_m] if key == "turm" else None,
+                    flat_base=True,
                 )
                 stl_bytes = _pack_binary_stl(f"{model.name}_{key}", prep_m, st)
                 zf.writestr(fname, stl_bytes)
@@ -656,13 +740,18 @@ def export_model(
     if fmt == "split_zip":
         neutral_parts = _collect_world_parts(model, hidden_parts=hidden_parts, wheel_spin_deg=wheel_spin_deg)
         hull_raw = [(p.name, vw, p.faces) for p, vw in neutral_parts if not p.in_turret]
-        turret_raw = [
-            (p.name, vw, p.faces)
+        turret_parts = [
+            (p, vw)
             for p, vw in _collect_world_parts(model, hidden_parts=hidden_parts, gun_pitch_deg=gun_pitch_deg)
             if p.in_turret
         ]
+        turret_raw = [(p.name, vw, p.faces) for p, vw in turret_parts]
+        units = [turret_of(p) for p, _vw in turret_parts]
         hull_m, hull_stats = _transform_to_print_space(hull_raw, scale_mm, z_up=z_up, ground_on_plate=ground_on_plate, solidify_mm=solidify_mm)
-        turret_m, turret_stats = _transform_to_print_space(turret_raw, scale_mm, z_up=z_up, ground_on_plate=ground_on_plate, solidify_mm=solidify_mm)
+        turret_m, turret_stats = _transform_to_print_space(
+            turret_raw, scale_mm, z_up=z_up, ground_on_plate=ground_on_plate, solidify_mm=solidify_mm,
+            separate=len(set(units)) > 1, units=units, flat_base=True,
+        )
 
         zbuf = io.BytesIO()
         with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:

@@ -240,6 +240,7 @@
 
         <div class="tool-group vp-turret-quick hidden" id="vpTurretQuick" data-i18n-title="turret_quick_title" title="Rotate turret (Gun &amp; wheels in “Rigging” tab)">
           <label class="tool-label" for="quickTurretYaw" data-i18n="lbl_turret_quick">Turret</label>
+          <select id="quickTurretSelect" class="tool-select turret-select hidden" data-i18n-title="rig_turret_select" title="Turret to move"></select>
           <input type="range" id="quickTurretYaw" class="quick-range" min="-180" max="180" value="0" />
           <span class="quick-val" id="quickTurretVal">0°</span>
         </div>
@@ -399,6 +400,11 @@
         </label>
 
         <div id="rigControlsBody">
+          <div class="rig-card hidden" id="turretSelectCard">
+            <div class="rig-card-head"><label for="turretSelect"><strong data-i18n="rig_turret_select">Turret to move</strong></label></div>
+            <select id="turretSelect" class="tool-select turret-select-full"></select>
+          </div>
+
           <div class="rig-card">
             <div class="rig-card-head">
               <label class="chk">

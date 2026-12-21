@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from engine.grp_parser import GeomNodeTree, GrpArchive, classify_rig_nodes, compute_posed_world_matrices  # noqa: E402
-from engine.stl_exporter import _lay_out_pieces, export_model, prepare_print_mesh  # noqa: E402
+from engine.stl_exporter import _flatten_base, _lay_out_pieces, export_model, prepare_print_mesh  # noqa: E402
 from tests import grp_fixture as fx  # noqa: E402
 
 VARIANTS = {
@@ -21,6 +21,8 @@ VARIANTS = {
     "two_bone_limits": {"bone_limits": 2},
     "oodle": {"compress": "oodle"},
     "old_layout": {"old_layout": True},
+    "zlib": {"compress": "zlib"},
+    "old_layout_zlib": {"old_layout": True, "compress": "zlib"},
     "old_layout_lzma": {"old_layout": True, "compress": "lzma", "pad_verts": 60000},
     "oodle_several_blocks": {"compress": "oodle", "pad_verts": 60000},
 }
@@ -46,7 +48,7 @@ def test_all_archive_flavours_give_the_same_tank(tmp_path, kw):
     assert sum(len(p.faces) for p in mdl.parts) == 12 * 7
     assert np.allclose(mdl.bbox_min, (-3, 0, -1.5), atol=2e-3)
     assert np.allclose(mdl.bbox_max, (4, 2.2, 1.5), atol=2e-3)
-    assert mdl.rig_nodes == {"turret": [1], "gun": [2], "wheel": [3, 4]}
+    assert mdl.rig_nodes == {"turret": [1], "turret_sub": [], "gun": [2], "wheel": [3, 4]}
     # Dagor Z = left becomes -Z in the right-handed scene
     left = next(p for p in mdl.parts if p.name == "track_l")
     assert left.vertices[:, 2].max() < 0
@@ -187,3 +189,33 @@ def test_bodies_that_share_an_edge_are_told_apart():
     v, f = prepare_print_mesh(v, f, 0.8)
     assert _faces_per_edge(v, f) == {2}
     assert len(f) == 24  # still two closed boxes, not hollow ones
+
+
+TWO_TURRETS = [("root", -1, (0, 0, 0)), ("bone_turret_01", 0, (2, 1, 0)), ("bone_gun_01", 1, (1, 0, 0)),
+               ("bone_turret_02", 0, (-3, 1, 0)), ("bone_gun_02", 3, (1, 0, 0)), ("bone_turret_03", 1, (0, 1, 0))]
+
+
+def test_turrets_turn_one_by_one():
+    skel = GeomNodeTree(fx.skeleton(TWO_TURRETS, False))
+    rig = classify_rig_nodes(skel)
+    assert (rig["turret"], rig["turret_sub"], rig["gun"]) == ([1, 3], [5], [2, 4])
+    w = compute_posed_world_matrices(skel, turret_yaw_deg={3: 90, 5: 180}, gun_pitch_deg={4: 30})
+    ahead = np.array([m[:3, 0] for m in w])
+    assert np.allclose(ahead[[1, 2]], (1, 0, 0), atol=1e-5)  # the first turret keeps still
+    assert np.allclose(ahead[3], (0, 0, -1), atol=1e-5)
+    assert np.allclose(ahead[4], (0, 0.5, -np.sqrt(0.75)), atol=1e-5)
+    assert np.allclose(ahead[5], (-1, 0, 0), atol=1e-5)
+    # One number still means every turret, and what sits on top is not turned twice
+    w = compute_posed_world_matrices(skel, turret_yaw_deg=90)
+    assert np.allclose([w[i][:3, 0] for i in (1, 3, 5)], (0, 0, -1), atol=1e-5)
+
+
+def test_piece_on_a_thin_edge_gets_a_flat_base():
+    # A roof standing on its ridge
+    v = np.array([(0, 0, 0), (40, 0, 0), (0, -5, 5), (40, -5, 5), (0, 5, 5), (40, 5, 5)], np.float32)
+    f = np.array([(0, 1, 2), (1, 3, 2), (0, 4, 1), (1, 4, 5), (2, 3, 4), (3, 5, 4), (0, 2, 4), (1, 5, 3)], np.uint32)
+    (_n, out, _f), = _flatten_base([("roof", v, f)])
+    assert 0 < out[:, 2].min() <= 0.6
+    box = fx.box((0, 0, 0), (9, 9, 9)).astype(np.float32)
+    (_n, same, _f), = _flatten_base([("box", box, fx.BOX_FACES.astype(np.uint32))])
+    assert np.array_equal(same, box)

@@ -14,7 +14,7 @@ import re
 import struct
 import zlib
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 
@@ -360,7 +360,8 @@ WHEEL_NODE_RE = re.compile(r"^(bone_)?wheel_[lr]_(\d+|front|back|drive|idler|top
 
 def classify_rig_nodes(skeleton: Optional[GeomNodeTree]) -> Dict[str, List[int]]:
     """Find skeleton node indices for turrets, guns, and wheels (excluding nested duplicates)."""
-    res = {"turret": [], "gun": [], "wheel": []}
+    # turret_sub: turrets on top of another turret; they turn along with it and can be turned on their own
+    res = {"turret": [], "turret_sub": [], "gun": [], "wheel": []}
     if skeleton is None:
         return res
 
@@ -380,8 +381,7 @@ def classify_rig_nodes(skeleton: Optional[GeomNodeTree]) -> Dict[str, List[int]]
     for n in skeleton.nodes:
         low = n.name.lower()
         if TURRET_NODE_RE.match(low):
-            if not _has_ancestor_match(n.idx, TURRET_NODE_RE):
-                res["turret"].append(n.idx)
+            res["turret_sub" if _has_ancestor_match(n.idx, TURRET_NODE_RE) else "turret"].append(n.idx)
         elif GUN_NODE_RE.match(low):
             if not _has_ancestor_match(n.idx, GUN_NODE_RE):
                 res["gun"].append(n.idx)
@@ -406,18 +406,30 @@ def classify_rig_nodes(skeleton: Optional[GeomNodeTree]) -> Dict[str, List[int]]
     return res
 
 
+Angle = Union[float, Dict[int, float]]
+
+
+def _angle_of(angle: Angle, idx: int, group: List[int]) -> float:
+    if isinstance(angle, dict):
+        return float(angle.get(idx, 0.0))
+    return float(angle) if idx in group else 0.0
+
+
 def compute_posed_world_matrices(
     skeleton: Optional[GeomNodeTree],
-    turret_yaw_deg: float = 0.0,
-    gun_pitch_deg: float = 0.0,
+    turret_yaw_deg: Angle = 0.0,
+    gun_pitch_deg: Angle = 0.0,
     wheel_spin_deg: float = 0.0,
 ) -> List[np.ndarray]:
-    """Compute world 4x4 matrix for every skeleton node given pose angles."""
+    """
+    Compute world 4x4 matrix for every skeleton node given pose angles. Turret and gun angles are
+    either one number for all of them or a dictionary {node index: angle}.
+    """
     if skeleton is None:
         return []
     rig = classify_rig_nodes(skeleton)
-    turret_set = set(rig["turret"])
-    gun_set = set(rig["gun"])
+    yaws = {i: _angle_of(turret_yaw_deg, i, rig["turret"]) for i in rig["turret"] + rig["turret_sub"]}
+    pitches = {i: _angle_of(gun_pitch_deg, i, rig["gun"]) for i in rig["gun"]}
     wheel_set = set(rig["wheel"])
 
     world: List[Optional[np.ndarray]] = [None] * len(skeleton.nodes)
@@ -430,10 +442,10 @@ def compute_posed_world_matrices(
         # Skeletons are mirrored, sometimes in the root and sometimes in the turret itself,
         # so the direction follows from the bind pose in model space, not from the local matrix
         sign = -1.0 if np.linalg.det(node.wtm[:3, :3]) < 0 else 1.0
-        if idx in turret_set and abs(turret_yaw_deg) > 1e-5:
-            local = local @ _rot_y(turret_yaw_deg * sign)
-        if idx in gun_set and abs(gun_pitch_deg) > 1e-5:
-            local = local @ _rot_z(gun_pitch_deg)  # from X (forward) to Y (up), mirrored or not
+        if abs(yaws.get(idx, 0.0)) > 1e-5:
+            local = local @ _rot_y(yaws[idx] * sign)
+        if abs(pitches.get(idx, 0.0)) > 1e-5:
+            local = local @ _rot_z(pitches[idx])  # from X (forward) to Y (up), mirrored or not
         if idx in wheel_set and abs(wheel_spin_deg) > 1e-5:
             local = local @ _rot_z(-wheel_spin_deg * sign * (-1.0 if node.wtm[2, 2] < 0 else 1.0))
 
@@ -716,7 +728,14 @@ def read_mat_vdata(r: BinReader, hdr_field: int, flag: int) -> "MatVData":
     if hdr_field >> 30 == 1:
         return _read_lzma_vdata(r, hdr_field & 0x3FFFFFFF, flag)
     if hdr_field & 0x80000000:
-        raise ValueError("Unsupported old model format (zlib vertex data)")
+        # Even older models: the header size is negative, a zlib stream without a stored length follows
+        dec = zlib.decompressobj()
+        try:
+            raw = dec.decompress(r.data[r.pos :])
+        except zlib.error as e:
+            raise ValueError(f"Damaged archive: {e}") from e
+        r.seek(r.size - len(dec.unused_data), 0)
+        return MatVData(BinReader(raw), flag=flag, hdr_size=0x100000000 - hdr_field)
     start = r.tell()
     mvd = MatVData(BinReader(r.data[start:]), flag=flag, hdr_size=hdr_field)
     size = mvd.vd_start_ofs if mvd.gv_headers else hdr_field

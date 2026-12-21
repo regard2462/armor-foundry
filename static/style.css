@@ -249,6 +249,8 @@ html, body {
   background: var(--bg); border: 1px solid var(--border);
   color: var(--text); padding: 4px 6px; border-radius: 5px; font-size: 11.5px; outline: none;
 }
+.turret-select { max-width: 130px; }
+.turret-select-full { width: 100%; }
 .tool-divider { width: 1px; height: 18px; background: var(--border); margin: 0 2px; }
 .vp-turret-quick { gap: 5px; padding: 0 2px; }
 .quick-range { width: 78px; accent-color: var(--accent); cursor: pointer; }

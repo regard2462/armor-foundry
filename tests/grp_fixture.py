@@ -63,7 +63,7 @@ def encode_indices(idx):
 def mat_vdata(boxes, decl, compress, pad_verts=0):
     """
     One vertex buffer with all boxes. Returns (header field, stored bytes).
-    compress: False, True (zstd), "oodle" or "lzma". The Oodle variant also stores data behind the buffer table.
+    compress: False, True (zstd), "oodle", "lzma" or "zlib". The Oodle variant also stores data behind the buffer table.
     """
     verts = np.vstack(boxes + [np.zeros((pad_verts, 3))])
     vb = bytearray()
@@ -91,6 +91,8 @@ def mat_vdata(boxes, decl, compress, pad_verts=0):
         return len(hdr), raw
     if compress == "lzma":
         return len(hdr) | 0x40000000, lzma_stream(raw)
+    if compress == "zlib":
+        return 0x100000000 - len(hdr), zlib.compress(raw, 9)
     return len(hdr) | 0xC0000000, oodle_block(raw) if compress == "oodle" else zstd_block(raw)
 
 
