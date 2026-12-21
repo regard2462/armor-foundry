@@ -5,6 +5,7 @@
  */
 
 import * as fflate from 'fflate';
+import { decodeLzma } from './lzma.js';
 
 let _oozMod = null;
 async function getOoz() {
@@ -84,37 +85,53 @@ class BinReader {
 }
 
 async function decompressDagorBlock(r) {
-  const cSz = r.u24();
-  const cMethod = r.u8();
-  const cData = r.read(cSz);
+  // Dagor tagged block: 30-bit size, compression tag in the top two bits
+  const head = r.u32();
+  const size = head & 0x3fffffff;
+  const tag = head >>> 30;
+  const rest = r.size - r.pos;
+  if (size > rest) {
+    // Older archives keep a 24-bit size and use the whole top byte as the method
+    if (head >>> 24 === 0x60) return new BinReader(fflate.unzlibSync(r.read(head & 0xffffff)));
+    throw new Error('Beschädigtes Archiv: Datenblock ist größer als die Ressource.');
+  }
+  const cData = r.read(size);
 
-  if (cMethod === 0x80) {
+  if (tag === 2) {
     const ooz = await getOoz();
     const dv = new DataView(cData.buffer, cData.byteOffset, 4);
-    const maxOrig = dv.getUint32(0, true);
-    const raw = ooz.decompress(cData.subarray(4), maxOrig);
-    return new BinReader(raw);
-  } else if (cMethod === 0x40) {
+    return new BinReader(ooz.decompress(cData.subarray(4), dv.getUint32(0, true)));
+  }
+  if (tag === 1) {
     const fzstd = await getFzstd();
-    // Check ZSTD magic 0xFD2FB528
     const dv = new DataView(cData.buffer, cData.byteOffset, 4);
     const payload = dv.getUint32(0, true) === 0xfd2fb528 ? cData : cData.subarray(4);
     return new BinReader(fzstd.decompress(payload));
-  } else if (cMethod === 0x60) {
-    return new BinReader(fflate.unzlibSync(cData));
   }
-  throw new Error(`Nicht unterstützte Dagor-Kompression: 0x${cMethod.toString(16)}`);
+  throw new Error(`Nicht unterstützte Dagor-Kompression: ${tag}`);
 }
 
 // =============================================================================
 // GeomNodeTree
 // =============================================================================
 
-function parseGeomNodeTree(bytes) {
+async function parseGeomNodeTree(bytes) {
   const bfile = new BinReader(bytes);
   bfile.u32(); // sz_flags
-  const block = new BinReader(bfile.read());
-  const nodeCnt = block.u32();
+  let nodeCnt = bfile.u32();
+  let block;
+  if (nodeCnt >= 0x80000000) {
+    // Newer archives compress the node table: restore the plain layout (count + nodes)
+    nodeCnt -= 0x80000000;
+    const raw = (await decompressDagorBlock(bfile)).u8arr;
+    const plain = new Uint8Array(raw.byteLength + 4);
+    plain.set(raw, 4);
+    block = new BinReader(plain);
+  } else {
+    bfile.seek(4);
+    block = new BinReader(bfile.read());
+  }
+  block.seek(4);
 
   const nodes = [];
   const byName = new Map();
@@ -184,13 +201,15 @@ function classifyRigNodes(skel) {
       if (!WHEEL_RE.test(pname)) res.wheel.push(n.idx);
     }
   }
-  if (!res.turret.length) {
-    for (const n of skel.nodes) {
-      const low = n.name.toLowerCase();
-      if (TURRET_FALLBACK_RE.test(low) && !hasAncestorMatch(n.idx, TURRET_FALLBACK_RE)) {
-        res.turret.push(n.idx);
-      }
-    }
+  const noBoneTurret = !res.turret.length;
+  const gunParents = new Set();
+  for (const g of res.gun) {
+    for (let c = skel.nodes[g].parent, k = 0; c >= 0 && k < 64; c = skel.nodes[c].parent, k++) gunParents.add(c);
+  }
+  for (const n of skel.nodes) {
+    // Some models call the main turret "turret_01" and only the small ones "bone_turret_02"
+    if (!TURRET_FALLBACK_RE.test(n.name.toLowerCase()) || !(noBoneTurret || gunParents.has(n.idx))) continue;
+    if (!hasAncestorMatch(n.idx, TURRET_FALLBACK_RE) && !hasAncestorMatch(n.idx, TURRET_RE)) res.turret.push(n.idx);
   }
   return res;
 }
@@ -244,7 +263,7 @@ function parseShaderMesh(r) {
     const numV = r.u32();
     const startI = r.u32();
     const numFace = r.u32();
-    const baseVertex = r.u32();
+    const baseVertex = r.i32();
     elems.push({ mat, vdata, vdOrderIndex, startV, numV, startI, numFace, baseVertex });
   }
   return elems;
@@ -279,6 +298,66 @@ const VERTEX_LAYOUT = {
   '26:32': [4, false, 20, 'short'],
   '27:36': [0, false, 16, 'short'],
 };
+
+const VDATA_I16 = 0x20;
+const VDATA_I32 = 0x40;
+const VDATA_PACKED_IB = 0x200;
+
+// Vertex channel types (VSDT_* >> 16) -> byte size
+const CHANNEL_SIZE = {
+  0: 4, 1: 8, 2: 12, 3: 16, 4: 4, 5: 4, 6: 4, 7: 8, 9: 4, 10: 8, 11: 4, 12: 8,
+  13: 4, 14: 4, 15: 4, 16: 8, 21: 4, 22: 8, 23: 12, 24: 16,
+};
+
+function halfToFloat(h) {
+  const sign = h & 0x8000 ? -1 : 1;
+  const exp = (h >> 10) & 0x1f;
+  const frac = h & 0x3ff;
+  if (exp === 0) return sign * frac * 2 ** -24;
+  if (exp === 31) return frac ? NaN : sign * Infinity;
+  return sign * (1 + frac / 1024) * 2 ** (exp - 15);
+}
+
+// type -> [component size, reader]
+const POS_READERS = {
+  2: [4, (dv, o) => dv.getFloat32(o, true)],
+  3: [4, (dv, o) => dv.getFloat32(o, true)],
+  7: [2, (dv, o) => dv.getInt16(o, true)],
+  10: [2, (dv, o) => dv.getInt16(o, true) / 32767],
+  12: [2, (dv, o) => dv.getUint16(o, true) / 65535],
+  16: [2, (dv, o) => halfToFloat(dv.getUint16(o, true))],
+};
+const UV_READERS = {
+  1: [4, (dv, o) => dv.getFloat32(o, true)],
+  2: [4, (dv, o) => dv.getFloat32(o, true)],
+  6: [2, (dv, o) => dv.getInt16(o, true) / 4096],
+  9: [2, (dv, o) => dv.getInt16(o, true) / 4096],
+  15: [2, (dv, o) => halfToFloat(dv.getUint16(o, true))],
+};
+
+/**
+ * Read the vertex declaration stored next to the vertex data. Returns null when it is
+ * absent or does not describe this stride (then the VERTEX_LAYOUT table is used).
+ */
+function parseVertexDecl(reader, ofs, cnt, stride) {
+  if (cnt < 1 || cnt > 32 || ofs + cnt * 12 > reader.size) return null;
+  const { dv } = reader;
+  let pos = null, uv = null, cur = 0;
+  for (let i = 0; i < cnt; i++) {
+    const o = ofs + i * 12;
+    const type = dv.getInt32(o, true);
+    const usage = dv.getInt32(o + 4, true);
+    const usageIdx = dv.getInt16(o + 8, true);
+    if (dv.getUint16(o + 10, true) !== 0) continue; // other vertex stream
+    const kind = type >> 16;
+    if ((type & 0xffff) || !(kind in CHANNEL_SIZE)) return null;
+    if (usage === 0 && usageIdx === 0 && !pos) pos = { ofs: cur, kind };
+    else if (usage === 3 && usageIdx === 0 && !uv && kind in UV_READERS) uv = { ofs: cur, kind };
+    cur += CHANNEL_SIZE[kind];
+  }
+  if (cur !== stride || !pos || !(pos.kind in POS_READERS)) return null;
+  return { pos, uv };
+}
 
 function decodePackedIndices(bytes) {
   const size = bytes.byteLength;
@@ -315,8 +394,9 @@ function decodePackedIndices(bytes) {
 }
 
 class MatVData {
-  constructor(reader, flag = MVD_NORMAL) {
+  constructor(reader, flag = MVD_NORMAL, hdrSize = 0) {
     this.reader = reader;
+    this.hdrSize = hdrSize;
     this.flag = flag;
     this.gvHeaders = [];
     this.vdStartOfs = 0;
@@ -334,17 +414,23 @@ class MatVData {
       const b = r.readBlock(0x20);
       const vCnt = b.u32();
       const vStride = b.u8();
-      const iPackedSz = b.u24();
-      const iSz = b.u32();
-      const flags = b.u16();
-      const bf14 = b.u16();
-      const iCnt = b.u32();
-      const storageFormat = b.u32() + this.flag * 10;
+      let iPackedSz = b.u24();
+      const iSzRaw = b.u32();
+      iPackedSz += (iSzRaw >>> 28) * 0x1000000;
+      const iSz = iSzRaw & 0x0fffffff;
+      const flags = b.u32();
+      const declOfs = b.u32();
+      const declCnt = b.u32();
+      const storageFormat = declCnt + this.flag * 10;
       const vertexBlockSz = vCnt * vStride;
-      const fullSz = vertexBlockSz + (iPackedSz === 0 ? iSz : iPackedSz);
-      this.gvHeaders.push({ idx: i, vCnt, vStride, iPackedSz, iSz, flags, bf14, iCnt, storageFormat, vertexBlockSz, fullSz });
+      const packed = !!(flags & VDATA_PACKED_IB) && iSz > 0;
+      const indexSz = (flags & VDATA_I32) || (vCnt > 65536 && !(flags & VDATA_I16)) ? 4 : 2;
+      const fullSz = vertexBlockSz + (packed ? iPackedSz : iSz);
+      const decl = parseVertexDecl(r, declOfs, declCnt, vStride);
+      this.gvHeaders.push({ idx: i, vCnt, vStride, iPackedSz, iSz, packed, indexSz, decl, storageFormat, vertexBlockSz, fullSz });
     }
-    this.vdStartOfs = gvdOfs + gvdCnt * 0x20;
+    // The buffers follow the header, which may hold more than the buffer table
+    this.vdStartOfs = Math.max(this.hdrSize, gvdOfs + gvdCnt * 0x20);
   }
   getVertexData(idx) {
     if (this._cache.has(idx)) return this._cache.get(idx);
@@ -358,13 +444,30 @@ class MatVData {
 
     const keyStr = `${gv.storageFormat}:${gv.vStride}`;
     const layout = VERTEX_LAYOUT[keyStr] || [0, gv.vStride <= 16 && (gv.storageFormat === 2 || gv.storageFormat === 3 || gv.storageFormat === 13), -1, 'none'];
-    const [posOfs, isShort, uvOfs, uvKind] = layout;
+    const [posOfs, isShortGuess, uvOfs, uvKind] = layout;
+    // With a declaration there is nothing to guess, so the per-element check below is skipped too
+    const isShort = isShortGuess && !gv.decl;
 
     const verts = new Float32Array(gv.vCnt * 3);
     const uvs = new Float32Array(gv.vCnt * 2);
     const stride = gv.vStride;
 
-    for (let i = 0; i < gv.vCnt; i++) {
+    if (gv.decl) {
+      const { pos, uv } = gv.decl;
+      const [pSz, readPos] = POS_READERS[pos.kind];
+      const [uSz, readUv] = uv ? UV_READERS[uv.kind] : [0, null];
+      for (let i = 0; i < gv.vCnt; i++) {
+        const p = i * stride + pos.ofs;
+        verts[i * 3] = readPos(vdv, p);
+        verts[i * 3 + 1] = readPos(vdv, p + pSz);
+        verts[i * 3 + 2] = readPos(vdv, p + pSz * 2);
+        if (readUv) {
+          uvs[i * 2] = readUv(vdv, i * stride + uv.ofs);
+          uvs[i * 2 + 1] = readUv(vdv, i * stride + uv.ofs + uSz);
+        }
+      }
+    }
+    for (let i = 0; i < gv.vCnt && !gv.decl; i++) {
       const base = i * stride;
       if (isShort) {
         verts[i * 3] = vdv.getInt16(base + posOfs, true) / 32768.0;
@@ -385,18 +488,13 @@ class MatVData {
     }
 
     let faces;
-    if (gv.iPackedSz === 0) {
-      const faceCnt = Math.floor(gv.iSz / 6);
-      const idv = new DataView(iBytes.buffer, iBytes.byteOffset, iBytes.byteLength);
-      faces = new Uint32Array(faceCnt * 3);
-      for (let f = 0; f < faceCnt; f++) {
-        faces[f * 3] = idv.getUint16(f * 6, true);
-        faces[f * 3 + 1] = idv.getUint16(f * 6 + 2, true);
-        faces[f * 3 + 2] = idv.getUint16(f * 6 + 4, true);
-      }
+    if (gv.packed) {
+      faces = decodePackedIndices(iBytes.subarray(1, Math.max(1, gv.iPackedSz - 4)));
     } else {
-      const encodedSz = Math.max(0, gv.iPackedSz - 5);
-      faces = decodePackedIndices(iBytes.subarray(1, 1 + encodedSz));
+      const idxCnt = Math.floor(gv.iSz / (gv.indexSz * 3)) * 3;
+      const idv = new DataView(iBytes.buffer, iBytes.byteOffset, iBytes.byteLength);
+      faces = new Uint32Array(idxCnt);
+      for (let k = 0; k < idxCnt; k++) faces[k] = gv.indexSz === 4 ? idv.getUint32(k * 4, true) : idv.getUint16(k * 2, true);
     }
 
     const res = { verts, uvs, faces, vdv, stride, keyStr, posOfs, isShort, uvOfs, uvKind };
@@ -406,8 +504,99 @@ class MatVData {
 }
 
 // =============================================================================
-// GRP2 + DynModel Top-Level Parser
+// GRP2 / GRP3 + DynModel Top-Level Parser
 // =============================================================================
+
+/** Some community models contain broken vertices (NaN or astronomically far away). */
+function usable(verts, i) {
+  return Math.abs(verts[i * 3]) < 1e5 && Math.abs(verts[i * 3 + 1]) < 1e5 && Math.abs(verts[i * 3 + 2]) < 1e5;
+}
+
+/** Read a MatVData block. Blocks below 2 KB are stored uncompressed by the exporter. */
+async function readMatVData(r, hdrField, flag) {
+  if (hdrField >>> 29 === 6) return new MatVData(await decompressDagorBlock(r), flag, hdrField & 0x1fffffff);
+  if (hdrField >>> 30 === 1) {
+    // Models exported up to about 2016: LZMA stream without a stored length
+    const hdrSize = hdrField & 0x3fffffff;
+    let mvd = null;
+    const { data, used } = decodeLzma(r.u8arr.subarray(r.tell()), hdrSize, (head) => {
+      mvd = new MatVData(new BinReader(head), flag, hdrSize);
+      return mvd.vdStartOfs + mvd.gvHeaders.reduce((a, gv) => a + gv.fullSz, 0);
+    });
+    mvd = new MatVData(new BinReader(data), flag, hdrSize);
+    r.seek(used, 1);
+    return mvd;
+  }
+  if (hdrField >>> 31) throw new Error('Altes, nicht unterstütztes Modellformat (zlib-Vertexdaten).');
+  const start = r.tell();
+  const mvd = new MatVData(new BinReader(r.u8arr.subarray(start)), flag, hdrField);
+  const hdrSz = mvd.gvHeaders.length ? mvd.vdStartOfs : hdrField;
+  r.seek(start + hdrSz + mvd.gvHeaders.reduce((a, gv) => a + gv.fullSz, 0));
+  return mvd;
+}
+
+/** Random access to an ArrayBuffer or to a File/Blob (only the needed ranges are read from disk). */
+function makeSource(input) {
+  if (typeof Blob !== 'undefined' && input instanceof Blob) {
+    return { size: input.size, read: async (a, b) => new Uint8Array(await input.slice(a, b).arrayBuffer()) };
+  }
+  const bytes = new Uint8Array(input);
+  return { size: bytes.byteLength, read: async (a, b) => bytes.subarray(a, b) };
+}
+
+async function readGrpEntries(src) {
+  const head = new BinReader(await src.read(0, 64));
+  const magic = head.size >= 48 ? textDecoder.decode(head.read(4)) : '';
+  // GRP3 only stores the reference table differently, which is not needed here
+  if (magic !== 'GRP2' && magic !== 'GRP3') throw new Error(`Keine gültige GRP-Datei (Header: ${magic || 'zu kurz'})`);
+  head.u32();
+  const fullDataSize = head.u32();
+  head.u32();
+  const nameTblOfs = head.u32();
+  const nameCnt = head.u32();
+  head.seek(8, 1);
+  const resTblOfs = head.u32();
+  const resCnt = head.u32();
+
+  const tablesEnd = Math.max(nameTblOfs + nameCnt * 4, resTblOfs + resCnt * 12);
+  if (tablesEnd > src.size) throw new Error('GRP-Datei ist unvollständig oder beschädigt.');
+  let r = new BinReader(await src.read(0, Math.min(src.size, Math.max(tablesEnd, 16 + fullDataSize))));
+
+  const rawEntries = [];
+  r.seek(resTblOfs);
+  for (let i = 0; i < resCnt; i++) {
+    const classId = r.u32();
+    const offset = r.u32();
+    const resId = r.u32() & 0xffff; // upper half is reserved
+    if (offset !== 0) rawEntries.push({ classId, offset, resId }); // 0: stored in another pack
+  }
+  const nameOffsets = [];
+  r.seek(nameTblOfs);
+  for (let i = 0; i < nameCnt; i++) nameOffsets.push(r.u32());
+
+  // Usually all names sit in the header block; read further only when they do not
+  const maxName = nameOffsets.reduce((m, o) => (o < src.size && o > m ? o : m), 0);
+  if (maxName + 256 > r.size && r.size < src.size) r = new BinReader(await src.read(0, Math.min(src.size, maxName + 256)));
+  const names = nameOffsets.map((o) => (o < r.size ? r.readCStrAt(o) : ''));
+
+  const sortedOfs = Array.from(new Set([...rawEntries.map((e) => e.offset), src.size])).sort((a, b) => a - b);
+  const nextOfs = new Map();
+  for (let i = 0; i < sortedOfs.length - 1; i++) nextOfs.set(sortedOfs[i], sortedOfs[i + 1]);
+  for (const e of rawEntries) {
+    e.name = e.resId < names.length ? names[e.resId] : `res_${e.resId}`;
+    e.size = (nextOfs.get(e.offset) ?? src.size) - e.offset;
+  }
+  return rawEntries;
+}
+
+/** List the 3D models of an archive from its header only: [{ name, size, hasSkeleton }]. */
+export async function listDagorModels(input) {
+  const entries = await readGrpEntries(makeSource(input));
+  const all = new Set(entries.map((e) => e.name));
+  return entries
+    .filter((e) => e.classId === CLASS_DYN_MODEL)
+    .map((e) => ({ name: e.name, size: e.size, hasSkeleton: all.has(`${e.name}_skeleton`) }));
+}
 
 function invertMat4ColMajor(m) {
   const out = new Float32Array(16);
@@ -449,45 +638,12 @@ function transformPointColMajor(m, x, y, z) {
   ];
 }
 
-export async function parseDagorGrpBuffer(arrayBuffer, filename, desiredVariant = '', lodIndex = 0) {
-  const bytes = new Uint8Array(arrayBuffer);
-  const r = new BinReader(bytes);
-  const magic = textDecoder.decode(r.read(4));
-  if (magic !== 'GRP2') throw new Error(`Keine gültige GRP2-Datei (Header: ${magic})`);
-
-  r.u32(); r.u32(); r.u32();
-  const nameTblOfs = r.u32();
-  const nameCnt = r.u32();
-  r.seek(8, 1);
-  const resTblOfs = r.u32();
-  const resCnt = r.u32();
-
-  const names = [];
-  r.seek(nameTblOfs, 0);
-  const nameOffsets = [];
-  for (let i = 0; i < nameCnt; i++) nameOffsets.push(r.u32());
-  for (const nofs of nameOffsets) names.push(r.readCStrAt(nofs));
-
-  const rawEntries = [];
-  r.seek(resTblOfs, 0);
-  for (let i = 0; i < resCnt; i++) {
-    const classId = r.u32();
-    const offset = r.u32();
-    const resId = r.u32();
-    rawEntries.push({ name: resId < names.length ? names[resId] : `res_${resId}`, classId, offset, resId });
-  }
-
-  const sortedOfs = Array.from(new Set([...rawEntries.map((e) => e.offset), bytes.byteLength])).sort((a, b) => a - b);
-  const nextOfs = new Map();
-  for (let i = 0; i < sortedOfs.length - 1; i++) nextOfs.set(sortedOfs[i], sortedOfs[i + 1]);
-
-  const byName = new Map();
-  const dynEntries = [];
-  for (const e of rawEntries) {
-    e.size = (nextOfs.get(e.offset) ?? bytes.byteLength) - e.offset;
-    byName.set(e.name, e);
-    if (e.classId === CLASS_DYN_MODEL) dynEntries.push(e);
-  }
+/** @param {ArrayBuffer|Blob} input */
+export async function parseDagorGrpBuffer(input, filename, desiredVariant = '', lodIndex = 0) {
+  const src = makeSource(input);
+  const entries = await readGrpEntries(src);
+  const byName = new Map(entries.map((e) => [e.name, e]));
+  const dynEntries = entries.filter((e) => e.classId === CLASS_DYN_MODEL);
 
   if (!dynEntries.length) throw new Error('Kein 3D-DynModel in diesem GRP-Archiv gefunden.');
 
@@ -497,31 +653,39 @@ export async function parseDagorGrpBuffer(arrayBuffer, filename, desiredVariant 
   }
 
   let skel = null;
-  const skelEntry = byName.get(`${target.name}_skeleton`);
-  if (skelEntry && skelEntry.classId === CLASS_GEOM_NODE_TREE) {
-    skel = parseGeomNodeTree(bytes.subarray(skelEntry.offset, skelEntry.offset + skelEntry.size));
-  }
+  // Damaged/x-ray variants may share the skeleton of the intact model
+  const skelEntry = [target.name, target.name.replace(/_(dmg|xray)$/, '')]
+    .map((n) => byName.get(`${n}_skeleton`))
+    .find((e) => e && e.classId === CLASS_GEOM_NODE_TREE);
+  if (skelEntry) skel = await parseGeomNodeTree(await src.read(skelEntry.offset, skelEntry.offset + skelEntry.size));
 
   // Parse DynModel
-  const mr = new BinReader(bytes.subarray(target.offset, target.offset + target.size));
-  mr.u32(); // lodHdrInfo
+  const mr = new BinReader(await src.read(target.offset, target.offset + target.size));
+  const lodHdrSz = mr.u32();
   const texCnt = mr.u32();
   const matCnt = mr.u32();
   const vdataNum = mr.u32();
   const num = mr.u32();
-  const mvdHdrSz = num & 0x3fffffff;
-  const mvdHdrFlag = num !== mvdHdrSz;
+  const mvdHdrFlag = num >>> 30 !== 0;
 
   if (!(texCnt === 0xffffffff && matCnt === 0xffffffff)) {
     const texMapSz = mr.u32();
     mr.seek(texMapSz, 1);
   }
 
-  let mvd = null;
-  if (vdataNum === 0) mr.seek(0x20, 1);
-  else if (!mvdHdrFlag) mr.seek(0x10, 1);
-  else mvd = new MatVData(await decompressDagorBlock(mr), MVD_NORMAL);
+  const rigidMvd = await readMatVData(mr, num, MVD_NORMAL);
+  const mvd = vdataNum > 0 ? rigidMvd : null;
 
+  // LOD table: starts with its own offset and count, so its position can be verified
+  const lodTableAt = (p) => {
+    if (p + 8 > mr.size) return false;
+    const n = mr.dv.getUint32(p + 4, true);
+    return n > 0 && n <= 32 && mr.dv.getUint32(p, true) + n * 16 === lodHdrSz;
+  };
+  if (num >>> 30 === 1 && !lodTableAt(mr.pos)) {
+    // The LZMA encoder may leave a few flush bytes behind
+    for (let p = Math.max(0, mr.pos - 8); p <= mr.pos + 16; p++) if (lodTableAt(p)) { mr.seek(p); break; }
+  }
   const blockSz = mr.u32();
   const md = mr.readBlock(blockSz - 4);
   const lodCount = md.u32();
@@ -569,36 +733,59 @@ export async function parseDagorGrpBuffer(arrayBuffer, filename, desiredVariant 
   const lods = [];
   for (let l = 0; l < lodCount; l++) {
     const ofs = mr.tell();
-    mr.u32(); // hdrSz
+    const rigidOfs = mr.u32();
     const rigidCnt = mr.u32();
     mr.seek(8, 1);
     mr.u32(); // skinOfs
     const skinCnt = mr.u32();
     mr.seek(8, 1);
 
-    const rigids = [];
+    const rigids = [], meshSizes = [];
+    mr.seek(ofs + rigidOfs);
     for (let j = 0; j < rigidCnt; j++) {
-      const rb = mr.readBlock(0x20);
-      rb.u64(); rb.seek(16, 1);
-      rigids.push(rb.u32());
-      rb.u32();
+      const sizes = [];
+      if (rigidOfs === 0x20) {
+        sizes.push(mr.u64());
+      } else {
+        // Older models (until about 2019) list the meshes in a table of their own
+        const tabOfs = mr.u32(), tabCnt = mr.u32();
+        mr.seek(8, 1);
+        for (let k = 0; k < tabCnt; k++) sizes.push(mr.dv.getUint32(ofs + tabOfs + 16 * k, true));
+      }
+      mr.seek(16, 1); // bounding sphere
+      const nodeId = mr.u32();
+      mr.seek(4, 1);
+      for (const sz of sizes) {
+        rigids.push(nodeId);
+        meshSizes.push(sz % 0x40000000); // the top bits are flags
+      }
     }
-    mr.seek(occ[l][0] - (mr.tell() - ofs), 1);
-    const shaderMeshes = [];
-    for (let j = 0; j < rigidCnt; j++) shaderMeshes.push(parseShaderMesh(mr));
+    mr.seek(ofs + occ[l][0]);
+    const shaderMeshes = meshSizes.map((sz) => parseShaderMesh(mr.readBlock(sz)));
     lods.push({ rigids, skinCnt, shaderMeshes });
   }
 
   // SkinnedMeshResource (tracks, antennas)
   let skinnedMvd = null;
   const skinnedLods = [];
-  if (mr.tell() + 4 < mr.size) {
+  if (lods.some((l) => l.skinCnt > 0) && mr.tell() + 8 < mr.size) {
     const smCnt = mr.u32();
-    if (smCnt === 1) {
+    if (smCnt >= 1) {
       const smBlock = mr.readBlock(mr.u32());
-      smBlock.u64(); smBlock.u32(); smBlock.u32(); smBlock.u32(); smBlock.u32();
-      skinnedMvd = new MatVData(await decompressDagorBlock(smBlock), mvdHdrFlag ? MVD_SKINNED : MVD_SKINNED_FLAG);
-      const rest = smBlock.read();
+      // One entry per supported bone limit; the first one is what the game uses on PC
+      smBlock.u32();
+      const dataOfs = smBlock.u32();
+      smBlock.seek(dataOfs, 1);
+      smBlock.u32(); smBlock.u32(); smBlock.u32(); // textures are shared, no name table here
+      const skinHdr = smBlock.u32();
+      skinnedMvd = await readMatVData(smBlock, skinHdr, mvdHdrFlag ? MVD_SKINNED : MVD_SKINNED_FLAG);
+      let rest = smBlock.read();
+      if (skinHdr >>> 30 === 1) {
+        // Up to a few flush bytes of the LZMA stream may come first
+        for (let p = 0; p <= 16; p++) {
+          if (rest[p] === 0x78 && ((rest[p] << 8) | rest[p + 1]) % 31 === 0) { rest = rest.subarray(p); break; }
+        }
+      }
       if (rest.byteLength > 0) {
         try {
           const skins = new BinReader(fflate.unzlibSync(rest));
@@ -615,7 +802,7 @@ export async function parseDagorGrpBuffer(arrayBuffer, filename, desiredVariant 
             }
             skinnedLods.push({ skinNodes: sNodes, meshes });
           }
-        } catch (_) { /* ignore */ }
+        } catch (err) { console.warn('Skinned meshes could not be read:', err); }
       }
     }
   }
@@ -647,7 +834,7 @@ export async function parseDagorGrpBuffer(arrayBuffer, filename, desiredVariant 
         const stepF = Math.max(1, Math.floor((endF - startF) / 64));
         for (let f = startF; f < endF && sampleVs.length < 64; f += stepF) {
           const vi = faces[f * 3] + elem.baseVertex;
-          if (vi < maxV) sampleVs.push(vi);
+          if (vi >= 0 && vi < maxV) sampleVs.push(vi);
         }
         if (sampleVs.length > 0) {
           const ratioAt = (cand) => {
@@ -686,7 +873,8 @@ export async function parseDagorGrpBuffer(arrayBuffer, filename, desiredVariant 
         const i0 = faces[f * 3] + elem.baseVertex;
         const i1 = faces[f * 3 + 1] + elem.baseVertex;
         const i2 = faces[f * 3 + 2] + elem.baseVertex;
-        if (i0 >= maxV || i1 >= maxV || i2 >= maxV) continue;
+        if (i0 >= maxV || i1 >= maxV || i2 >= maxV || i0 < 0 || i1 < 0 || i2 < 0) continue;
+        if (!usable(verts, i0) || !usable(verts, i1) || !usable(verts, i2)) continue;
 
         for (const vi of [i0, i1, i2]) {
           let ni = remap.get(vi);
@@ -806,6 +994,15 @@ export async function parseDagorGrpBuffer(arrayBuffer, filename, desiredVariant 
       parts.push({ name, verts, uvs, faces, vertCount: vc, triCount: tc, node_idx: partNodeIdx, skinned: isSkinned, category: cat, in_turret: inTurret, wtm: partWtm });
     }
   }
+
+  // Part names are the key for hiding and exporting parts, so they must be unique
+  const seenNames = new Set();
+  for (const p of parts) {
+    const base = p.name;
+    for (let n = 2; seenNames.has(p.name); n++) p.name = `${base}~${n}`;
+    seenNames.add(p.name);
+  }
+  if (!parts.length) throw new Error('Dieses Modell enthält keine lesbare Geometrie.');
 
   if (!Number.isFinite(bmin[0])) { bmin.fill(0); bmax.fill(0); }
 

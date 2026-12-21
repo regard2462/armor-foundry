@@ -18,7 +18,8 @@ function classifyKitGroup(name, entry, verts) {
     if (RIGHT_RE.test(low)) return 'laufwerk_rechts';
     let zSum = 0, cnt = 0;
     for (let i = 2; i < verts.length; i += 3) { zSum += verts[i]; cnt++; }
-    return (cnt && zSum / cnt >= 0) ? 'laufwerk_links' : 'laufwerk_rechts';
+    // Right-handed scene with X forward: -Z is left, +Z is right
+    return (!cnt || zSum / cnt <= 0) ? 'laufwerk_links' : 'laufwerk_rechts';
   }
   if ((ACCESSORY_RE.test(low) || entry.category === 'decor' || entry.category === 'optic') && !MAIN_GUN_RE.test(low)) {
     return 'zubehoer';
@@ -43,7 +44,7 @@ function extractWorldTriangles(partEntries, hiddenParts, filterFn = null) {
     const pos = geom.getAttribute('position');
     if (!pos || pos.count === 0) continue;
 
-    mesh.updateMatrixWorld(true);
+    mesh.updateWorldMatrix(true, false); // parents too: the pose may have changed since the last frame
     const mat = mesh.matrixWorld;
     const idx = geom.getIndex();
     const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
@@ -85,6 +86,28 @@ function computeBounds(groups) {
 }
 
 /**
+ * The kit layout (flat running gear, tilted barrel) expects X forward, as in .grp files.
+ * Other formats often drive along Z: turn those, using the gun to tell front from back.
+ */
+function turnToXForward(groups) {
+  const b = computeBounds(groups);
+  if (b.maxZ - b.minZ <= (b.maxX - b.minX) * 1.05) return;
+  const guns = groups.filter((g) => g.entry.category === 'gun' || MAIN_GUN_RE.test(g.name));
+  let dir = 1;
+  if (guns.length) {
+    const gb = computeBounds(guns);
+    if (gb.minZ + gb.maxZ < b.minZ + b.maxZ) dir = -1;
+  }
+  for (const g of groups) {
+    const v = g.verts;
+    for (let i = 0; i < v.length; i += 3) {
+      const x = v[i], z = v[i + 2];
+      v[i] = z * dir; v[i + 2] = -x * dir;
+    }
+  }
+}
+
+/**
  * Weld seams, orient every connected shell outward and, when thicknessMm > 0,
  * give open single-sided shells a real wall thickness (closed shells stay as they are).
  * Input and output are triangle soups (9 floats per triangle).
@@ -104,7 +127,7 @@ export function preparePrintMesh(soup, thicknessMm = 0) {
     if (id === undefined) { id = vx.length / 3; keyOf.set(k, id); vx.push(x, y, z); }
     tri[i] = id;
   }
-  const nV = vx.length / 3;
+  const nW = vx.length / 3;
   const faces = [];
   const seen = new Set();
   for (let t = 0; t < triCount; t++) {
@@ -119,16 +142,64 @@ export function preparePrintMesh(soup, thicknessMm = 0) {
   const nF = faces.length / 3;
   if (!nF) return new Float32Array(0);
 
-  // 2. Connected shells (union-find)
-  const parent = new Int32Array(nV);
-  for (let i = 0; i < nV; i++) parent[i] = i;
-  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  // 2. Shells: faces joined by a shared edge (exactly two faces). Bodies that merely touch in a
+  // corner or along an edge stay separate, otherwise one of them could end up inside out.
+  // `turned` tells whether a face has the opposite winding of its parent: some models mix both
+  // within one body, which slicers show as holes.
+  const parent = new Int32Array(nF);
+  const turned = new Uint8Array(nF);
+  for (let i = 0; i < nF; i++) parent[i] = i;
+  const find = (i) => {
+    let root = i, flip = 0;
+    while (parent[root] !== root) { flip ^= turned[root]; root = parent[root]; }
+    while (parent[i] !== root && i !== root) {
+      const next = parent[i], own = turned[i];
+      parent[i] = root; turned[i] = flip;
+      flip ^= own; i = next;
+    }
+    return root;
+  };
+  const edgeFaces = new Map(); // edge -> [first face, second face, count, both in the same direction]
   for (let f = 0; f < nF; f++) {
-    const r0 = find(faces[f * 3]);
-    for (let k = 1; k < 3; k++) { const r = find(faces[f * 3 + k]); if (r !== r0) parent[r] = r0; }
+    for (let k = 0; k < 3; k++) {
+      const a = faces[f * 3 + k], b = faces[f * 3 + (k + 1) % 3];
+      const key = a < b ? a * nW + b : b * nW + a;
+      const e = edgeFaces.get(key);
+      if (!e) edgeFaces.set(key, [f, -1, 1, a < b]);
+      else { e[2]++; e[1] = f; e[3] = e[3] === a < b; }
+    }
   }
-  const lab = new Int32Array(nV);
-  for (let i = 0; i < nV; i++) lab[i] = find(i);
+  for (const [f0, f1, n, sameDir] of edgeFaces.values()) {
+    if (n !== 2) continue;
+    const r0 = find(f0), r1 = find(f1);
+    if (r0 === r1) continue;
+    const flip0 = r0 === f0 ? 0 : turned[f0], flip1 = r1 === f1 ? 0 : turned[f1];
+    parent[r1] = r0;
+    turned[r1] = flip0 ^ flip1 ^ (sameDir ? 1 : 0); // neighbours must run along the edge in opposite directions
+  }
+  for (let f = 0; f < nF; f++) {
+    if (find(f) !== f && turned[f]) { const t = faces[f * 3 + 1]; faces[f * 3 + 1] = faces[f * 3 + 2]; faces[f * 3 + 2] = t; }
+  }
+  // Give every shell its own copy of the vertices it uses
+  const shellVert = new Map();
+  const labels = [];
+  const weldedV = vx.slice();
+  vx.length = 0;
+  for (let i = 0; i < faces.length; i++) {
+    const shell = find(Math.floor(i / 3)), w = faces[i];
+    const key = shell * nW + w;
+    let id = shellVert.get(key);
+    if (id === undefined) {
+      id = labels.length;
+      shellVert.set(key, id);
+      labels.push(shell);
+      vx.push(weldedV[w * 3], weldedV[w * 3 + 1], weldedV[w * 3 + 2]);
+    }
+    faces[i] = id;
+  }
+  const nV = labels.length;
+  const shellIds = new Map();
+  const lab = Int32Array.from(labels, (l) => { if (!shellIds.has(l)) shellIds.set(l, shellIds.size); return shellIds.get(l); });
 
   // 3. Orient each shell outward (signed volume around the shell centroid)
   const cen = new Float64Array(nV * 3), cnt = new Float64Array(nV);
@@ -151,22 +222,23 @@ export function preparePrintMesh(soup, thicknessMm = 0) {
   const outF = faces.slice();
   const outV = vx.slice();
   if (thicknessMm > 0.05) {
-    // 4. Open border edges (used by exactly one triangle)
-    const edgeCount = new Map();
-    const ek = (a, b) => (a < b ? a * nV + b : b * nV + a);
+    // 4. Border edges: more faces run along them in one direction than in the other. Besides open
+    // borders these are twisted sheets and three faces meeting in one edge.
+    const balance = new Map();
     for (let f = 0; f < nF; f++) {
       for (let k = 0; k < 3; k++) {
-        const key = ek(faces[f * 3 + k], faces[f * 3 + (k + 1) % 3]);
-        edgeCount.set(key, (edgeCount.get(key) || 0) + 1);
+        const a = faces[f * 3 + k], b = faces[f * 3 + (k + 1) % 3];
+        const key = a < b ? a * nV + b : b * nV + a;
+        balance.set(key, (balance.get(key) || 0) + (a < b ? 1 : -1));
       }
     }
     const border = [];
     const openShell = new Uint8Array(nV);
-    for (let f = 0; f < nF; f++) {
-      for (let k = 0; k < 3; k++) {
-        const a = faces[f * 3 + k], b = faces[f * 3 + (k + 1) % 3];
-        if (edgeCount.get(ek(a, b)) === 1) { border.push(a, b); openShell[lab[a]] = 1; }
-      }
+    for (const [key, n] of balance) {
+      if (!n) continue;
+      const lowV = Math.floor(key / nV), highV = key % nV;
+      openShell[lab[lowV]] = 1;
+      for (let i = Math.abs(n); i > 0; i--) border.push(n > 0 ? lowV : highV, n > 0 ? highV : lowV);
     }
     if (border.length) {
       const vn = new Float64Array(nV * 3);
@@ -341,6 +413,7 @@ export function exportSceneClientSide({
   const scaleTag = scaleMode === 'length' ? `${Math.round(targetLengthMm)}mm` : `1-${Math.round(scaleRatio)}`;
 
   if (format === 'kit_zip') {
+    turnToXForward(allRaw);
     const buckets = { wanne: [], turm: [], kanone: [], laufwerk_links: [], laufwerk_rechts: [], zubehoer: [] };
     for (const g of allRaw) {
       const k = classifyKitGroup(g.name, g.entry, g.verts);
@@ -385,7 +458,7 @@ export function exportSceneClientSide({
     const turretP = transformForPrint(turretRaw, scaleMmPerM, zUp, groundOnPlate, null, solidifyMm);
 
     const files = {};
-    files[`${modelName}_wanne.stl`] = packBinaryStl(`${modelName}_wanne`, hullP.groups, hullP.stats);
+    if (hullP.groups.length) files[`${modelName}_wanne.stl`] = packBinaryStl(`${modelName}_wanne`, hullP.groups, hullP.stats);
     if (turretP.groups.length) files[`${modelName}_turm.stl`] = packBinaryStl(`${modelName}_turm`, turretP.groups, turretP.stats);
     files['DRUCK_ANLEITUNG.txt'] = new TextEncoder().encode(
       `Armor Foundry — Turm & Wanne (${modelName})\nWanne: ${hullP.stats.length_mm}x${hullP.stats.width_mm}x${hullP.stats.height_mm} mm\nTurm: ${turretP.stats.length_mm}x${turretP.stats.width_mm}x${turretP.stats.height_mm} mm\n`

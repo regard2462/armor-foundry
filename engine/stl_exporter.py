@@ -89,35 +89,83 @@ def _weld_spatial_vertices(verts: np.ndarray, faces: np.ndarray, tol: float = 1e
     return w_verts, w_faces[valid]
 
 
-def _connected_components(n_v: int, faces: np.ndarray) -> np.ndarray:
-    """Label each vertex with the id of its connected component (shared welded vertices)."""
-    labels = np.arange(n_v, dtype=np.int64)
-    if len(faces) == 0:
-        return labels
+def _unify_winding(faces: np.ndarray, labels: np.ndarray, a: np.ndarray, b: np.ndarray, same_dir: np.ndarray) -> np.ndarray:
+    """
+    Neighbours (a[i], b[i]) must run along their edge in opposite directions. Some models mix
+    both windings within one body, which slicers show as holes.
+    """
+    if not same_dir.any():
+        return faces
+    todo = np.isin(labels[a], np.unique(labels[a[same_dir]]))  # only shells with a conflict
+    near: Dict[int, List[Tuple[int, bool]]] = {}
+    for x, y, s in zip(a[todo].tolist(), b[todo].tolist(), same_dir[todo].tolist()):
+        near.setdefault(x, []).append((y, s))
+        near.setdefault(y, []).append((x, s))
+    turned: Dict[int, bool] = {}
+    for start in near:
+        if start in turned:
+            continue
+        turned[start] = False
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for other, s in near[cur]:
+                if other not in turned:
+                    turned[other] = turned[cur] != s
+                    stack.append(other)
+    flip = np.array([k for k, v in turned.items() if v], dtype=np.int64)
+    out = faces.copy()
+    out[flip] = out[flip][:, [0, 2, 1]]
+    return out
+
+
+def _face_shells(faces: np.ndarray, n_v: int) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Returns (faces, shell label of each face), with the same winding within each shell.
+    Shell: faces joined by a shared edge (exactly two faces).
+    Bodies that merely touch in a corner or along an edge stay separate, otherwise one
+    of them could end up inside out.
+    """
+    n_f = len(faces)
     f = faces.astype(np.int64)
+    edges = np.sort(np.vstack((f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]])), axis=1)
+    keys = edges[:, 0] * n_v + edges[:, 1]
+    owner = np.tile(np.arange(n_f), 3)
+    order = np.argsort(keys, kind="stable")
+    keys, owner = keys[order], owner[order]
+    _u, start, counts = np.unique(keys, return_index=True, return_counts=True)
+    pairs = start[counts == 2]
+    a, b = owner[pairs], owner[pairs + 1]
+    forward = np.concatenate((f[:, 0] < f[:, 1], f[:, 1] < f[:, 2], f[:, 2] < f[:, 0]))[order]
+    same_dir = forward[pairs] == forward[pairs + 1]
+
+    labels = np.arange(n_f, dtype=np.int64)
     while True:
-        m = np.minimum(np.minimum(labels[f[:, 0]], labels[f[:, 1]]), labels[f[:, 2]])
-        new = labels.copy()
-        for k in range(3):
-            np.minimum.at(new, f[:, k], m)
-        # Pointer jumping so long chains (track links) converge quickly
-        while True:
-            jumped = new[new]
-            if np.array_equal(jumped, new):
+        la, lb = labels[a], labels[b]
+        if np.array_equal(la, lb):
+            return _unify_winding(faces, labels, a, b, same_dir), labels
+        lo, hi = np.minimum(la, lb), np.maximum(la, lb)
+        np.minimum.at(labels, hi, lo)  # hook the higher root below the lower one
+        while True:  # pointer jumping, so long chains (track links) converge quickly
+            jumped = labels[labels]
+            if np.array_equal(jumped, labels):
                 break
-            new = jumped
-        if np.array_equal(new, labels):
-            return labels
-        labels = new
+            labels = jumped
 
 
 def _boundary_edges(faces: np.ndarray, n_v: int) -> np.ndarray:
-    """Directed edges that belong to exactly one triangle (open mesh borders)."""
-    directed = np.vstack((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-    undirected = np.sort(directed, axis=1)
-    keys = undirected[:, 0].astype(np.uint64) * np.uint64(n_v + 1) + undirected[:, 1].astype(np.uint64)
-    _uniq, first_idx, counts = np.unique(keys, return_index=True, return_counts=True)
-    return directed[first_idx[counts == 1]]
+    """
+    Directed edges [E, 2] that more faces run along in one direction than in the other, once per
+    surplus face. Besides open borders these are twisted sheets and three faces in one edge.
+    """
+    f = faces.astype(np.int64)
+    d = np.vstack((f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]))
+    keys = d.min(axis=1) * n_v + d.max(axis=1)
+    uniq, inverse = np.unique(keys, return_inverse=True)
+    n = np.bincount(inverse.ravel(), weights=np.where(d[:, 0] < d[:, 1], 1, -1)).astype(np.int64)
+    edges = np.column_stack((uniq // n_v, uniq % n_v))
+    edges[n < 0] = edges[n < 0][:, ::-1]
+    return np.repeat(edges, np.abs(n), axis=0)
 
 
 def prepare_print_mesh(verts: np.ndarray, faces: np.ndarray, thickness_mm: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
@@ -136,7 +184,14 @@ def prepare_print_mesh(verts: np.ndarray, faces: np.ndarray, thickness_mm: float
     _u, keep = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
     faces = faces[np.sort(keep)]
 
-    labels = _connected_components(n_v, faces)
+    # Give every shell its own copy of the vertices it uses
+    faces, shell = _face_shells(faces, n_v)
+    keys = np.repeat(shell, 3) * n_v + faces.ravel().astype(np.int64)
+    uniq, inverse = np.unique(keys, return_inverse=True)
+    _s, labels = np.unique(uniq // n_v, return_inverse=True)
+    verts = verts[uniq % n_v]
+    faces = inverse.reshape(-1, 3).astype(np.uint32)
+    n_v = len(verts)
     face_lab = labels[faces[:, 0]]
 
     # Outward orientation per shell: signed volume around the shell's centroid
@@ -396,6 +451,8 @@ def export_model(
         gun_pitch_deg=gun_pitch_deg,
         wheel_spin_deg=wheel_spin_deg,
     )
+    if not full_parts:
+        raise ValueError("Keine sichtbaren Bauteile zum Exportieren.")
     scale_mm = _compute_scale_mm_per_m(full_parts, scale_ratio, target_length_mm)
 
     # -------------------------------------------------------------------------
@@ -495,7 +552,8 @@ def export_model(
 
         zbuf = io.BytesIO()
         with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(f"{model.name}_wanne.stl", _pack_binary_stl(f"{model.name}_wanne", hull_m, hull_stats))
+            if hull_m:
+                zf.writestr(f"{model.name}_wanne.stl", _pack_binary_stl(f"{model.name}_wanne", hull_m, hull_stats))
             if turret_m:
                 zf.writestr(f"{model.name}_turm.stl", _pack_binary_stl(f"{model.name}_turm", turret_m, turret_stats))
             readme = (

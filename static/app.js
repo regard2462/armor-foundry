@@ -10,6 +10,7 @@ import { parseDagorGrpBuffer } from './parsers/dagor_grp.js';
 import { parseWotPackageOrPrimitive } from './parsers/wot_primitives.js';
 import { parseDcsEdmBuffer } from './parsers/dcs_edm.js';
 import { exportSceneClientSide } from './parsers/stl_exporter_browser.js';
+import { buildCatalogItems, scanDirectoryHandle, sourcesFromDrop, sourcesFromFileList } from './catalog.js';
 import { t, getLang, setLang, applyI18nToDOM } from './i18n.js';
 
 // =============================================================================
@@ -41,9 +42,6 @@ const NATION_PAINT = {
   JP: 'olive_drab', CN: 'soviet_4bo', FR: 'nato_green', IT: 'desert_tan',
   SE: 'nato_green', IL: 'desert_tan',
 };
-
-const SUPPORTED_EXTS = ['.grp', '.glb', '.gltf', '.obj', '.stl', '.3mf', '.primitives_processed', '.primitives', '.pkg', '.edm'];
-const UTILITY_GRPS = new Set(['tanks.grp', 'air.grp', 'aircrafts.grp', 'aircraft_logic.grp', 'aircraft_xray.grp', 'ships.grp']);
 
 const state = {
   hasBackend: false,       // true when running via Flask locally; false on GitHub Pages!
@@ -82,6 +80,7 @@ const state = {
   // Three.js scene references
   skelGroups: [],
   skelBaseMatrices: [],
+  skelSigns: [],
   rigNodes: { turret: [], gun: [], wheel: [] },
   partEntries: new Map(),
   loadedTextures: {},
@@ -396,11 +395,10 @@ function loadServerTextures(vehicle, parsed, paintId) {
             paint: paintId,
           });
           const url = `./api/vehicle/${encodeURIComponent(vehicle.category)}/${encodeURIComponent(vehicle.file)}/mat-texture?${qs}`;
-          const reqVariant = vehicle.default_variant || '';
           texLoader.load(
             url,
             (tex) => {
-              if (state.currentVehicle?.file !== vehicle.file || (state.currentVehicle?.default_variant || '') !== reqVariant || state.paintId !== paintId) {
+              if (state.currentVehicle !== vehicle || state.descMaterials.get(matKey) !== mat || state.paintId !== paintId) {
                 tex.dispose();
                 return;
               }
@@ -468,6 +466,27 @@ function applyActiveMaterials() {
 const _tmpRot = new THREE.Matrix4();
 const _tmpMat = new THREE.Matrix4();
 
+/**
+ * Rotation direction of every node, from its whole parent chain: skeletons are mirrored, sometimes in
+ * the root and sometimes in the turret itself, so the local matrix alone does not tell.
+ */
+function computeRigSigns() {
+  const world = [];
+  const bindWorld = (i) => {
+    if (!world[i]) {
+      const p = state.skelGroups.indexOf(state.skelGroups[i].parent);
+      world[i] = state.skelBaseMatrices[i].clone();
+      if (p >= 0) world[i].premultiply(bindWorld(p));
+    }
+    return world[i];
+  };
+  state.skelSigns = state.skelGroups.map((_, i) => {
+    const m = bindWorld(i);
+    const yaw = m.determinant() < 0 ? -1 : 1;
+    return { yaw, wheel: m.elements[10] < 0 ? -yaw : yaw };
+  });
+}
+
 function applyRigPose() {
   if (!state.skelGroups.length) return;
   const active = state.rigEnabled;
@@ -485,17 +504,17 @@ function applyRigPose() {
     if (!grp || !base) continue;
 
     _tmpMat.copy(base);
-    const sign = base.determinant() < 0 ? -1 : 1;
+    const sign = state.skelSigns[i] || { yaw: 1, wheel: 1 };
     if (turretSet.has(i) && Math.abs(turretYawRad) > 1e-6) {
-      _tmpRot.makeRotationY(turretYawRad * sign);
+      _tmpRot.makeRotationY(turretYawRad * sign.yaw);
       _tmpMat.multiply(_tmpRot);
     }
     if (gunSet.has(i) && Math.abs(gunPitchRad) > 1e-6) {
-      _tmpRot.makeRotationZ(gunPitchRad * sign);
+      _tmpRot.makeRotationZ(gunPitchRad);
       _tmpMat.multiply(_tmpRot);
     }
     if (wheelSet.has(i) && Math.abs(wheelSpinRad) > 1e-6) {
-      _tmpRot.makeRotationZ(wheelSpinRad * sign);
+      _tmpRot.makeRotationZ(wheelSpinRad * sign.wheel);
       _tmpMat.multiply(_tmpRot);
     }
 
@@ -593,7 +612,7 @@ const DEMO_MODELS = [
 ].map((d) => ({ ...d, category: 'tanks', format: 'glb', source: 'browser', default_paint: 'auto', url: `./examples/${d.file}` }));
 
 async function bootApp() {
-  state.vehicles = [...DEMO_MODELS, ...state.vehicles];
+  state.vehicles = [...state.vehicles.filter((v) => !DEMO_MODELS.includes(v)), ...DEMO_MODELS];
   applyI18nToDOM();
   updateExportButtonLabel();
   try {
@@ -610,7 +629,10 @@ async function bootApp() {
         els.statVehicleCount.textContent = t('models_count', { count: data.vehicle_count || 0 });
         els.statTexQuality.textContent = state.hasHqTextures ? t('tex_hq') : t('tex_base');
         if (data.ok) await loadServerCatalog();
-        else els.vehicleList.innerHTML = `<div class="empty-hint">${t('empty_link_folder')}</div>`;
+        else {
+          renderCatalog();
+          showToast(t('empty_link_folder'));
+        }
         return;
       }
     }
@@ -679,113 +701,62 @@ async function browseServerFolder() {
 // =============================================================================
 
 async function pickBrowserDirectory() {
-  if ('showDirectoryPicker' in window) {
-    try {
-      const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
-      els.loadingText.textContent = t('scanning_folder');
-      els.loadingOverlay.classList.remove('hidden');
-      const found = [];
-
-      async function walk(handle, relPath, depth) {
-        if (depth > 5) return;
-        for await (const [name, entry] of handle.entries()) {
-          const low = name.toLowerCase();
-          if (entry.kind === 'directory') {
-            // Skip huge unrelated folders
-            if (['cache', 'sound', 'video', 'ui', 'compiledshaders', 'locales', 'win32', 'win64', 'battleye', 'replays', 'screenshots', 'content.hq'].includes(low)) continue;
-            await walk(entry, relPath ? `${relPath}/${name}` : name, depth + 1);
-          } else if (entry.kind === 'file') {
-            if (UTILITY_GRPS.has(low)) continue;
-            if (!SUPPORTED_EXTS.some((ext) => low.endsWith(ext))) continue;
-            let cat = 'community';
-            const rp = relPath.toLowerCase();
-            if (low.endsWith('.grp')) {
-              if (rp.includes('aircraft')) cat = 'aircrafts';
-              else if (rp.includes('ship')) cat = 'ships';
-              else cat = 'tanks';
-            }
-            const meta = formatNameFromFile(name);
-            const ext = low.endsWith('.primitives_processed') ? 'primitives_processed' : low.split('.').pop();
-            found.push({
-              file: name,
-              name: meta.name,
-              category: cat,
-              nation: meta.nation,
-              default_paint: meta.default_paint,
-              format: ext,
-              source: 'browser',
-              fileHandle: entry,
-            });
-          }
-        }
-      }
-
-      await walk(dirHandle, '', 0);
-      els.loadingOverlay.classList.add('hidden');
-      if (!found.length) {
-        showToast(t('toast_no_supported_folder'), true);
-        return;
-      }
-      found.sort((a, b) => a.name.localeCompare(b.name));
-      state.vehicles = [...state.vehicles.filter((v) => v.source === 'server'), ...found];
-      updateHeaderStatsText();
-      // Switch to first non-empty category
-      const firstCat = ['tanks', 'aircrafts', 'ships', 'community'].find((c) => found.some((f) => f.category === c)) || 'tanks';
-      setActiveCategory(firstCat);
-      showToast(t('toast_browser_linked', { count: found.length }));
-      return;
-    } catch (err) {
-      els.loadingOverlay.classList.add('hidden');
-      if (err.name === 'AbortError') return;
-    }
+  if (!('showDirectoryPicker' in window)) {
+    els.dirImportInput.click(); // Firefox / Safari
+    return;
   }
-  // Fallback for Firefox/Safari
-  els.dirImportInput.click();
+  let dirHandle;
+  try {
+    dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+  } catch (err) {
+    // Chrome refuses folders below "Program Files" (the Steam default) and then only reports a cancel
+    if (err.name === 'AbortError') showToast(t('toast_folder_blocked'));
+    else els.dirImportInput.click();
+    return;
+  }
+  await importSources(() => scanDirectoryHandle(dirHandle));
 }
 
-async function importLocalFiles(fileList) {
-  const files = Array.from(fileList || []);
-  const added = [];
-  for (const f of files) {
-    const low = f.name.toLowerCase();
-    if (UTILITY_GRPS.has(low)) continue;
-    if (!SUPPORTED_EXTS.some((ext) => low.endsWith(ext))) continue;
-    const rel = (f.webkitRelativePath || '').toLowerCase();
-    let cat = 'community';
-    if (low.endsWith('.grp') && rel) {
-      if (rel.includes('aircraft')) cat = 'aircrafts';
-      else if (rel.includes('ship')) cat = 'ships';
-      else if (rel.includes('tank')) cat = 'tanks';
-    }
-    const meta = formatNameFromFile(f.name);
-    const ext = low.endsWith('.primitives_processed') ? 'primitives_processed' : low.split('.').pop();
-    const item = {
-      file: f.name,
-      name: meta.name,
-      category: cat,
-      nation: meta.nation,
-      default_paint: meta.default_paint,
-      format: ext,
-      source: 'browser',
-      fileObj: f,
-    };
-    // Deduplicate
-    state.vehicles = state.vehicles.filter((v) => !(v.source === 'browser' && v.file === f.name && v.category === cat));
-    state.vehicles.unshift(item);
-    added.push(item);
-  }
+const vehicleKey = (v) => `${v.source}|${v.category}|${v.relDir || ''}|${v.file}|${v.default_variant || ''}`;
 
-  if (!added.length) {
-    showToast(t('toast_no_supported_files'), true);
+/** Add files or folders to the catalog. A single file is opened right away. */
+async function importSources(getSources) {
+  els.loadingText.textContent = t('scanning_folder');
+  els.loadingOverlay.classList.remove('hidden');
+  let items = [];
+  let isFolder = false;
+  try {
+    const sources = await getSources();
+    isFolder = sources.some((s) => s.relDir);
+    items = await buildCatalogItems(sources, formatNameFromFile);
+  } catch (err) {
+    console.error(err);
+    showToast(t('toast_error', { msg: err.message }), true);
+    return;
+  } finally {
+    els.loadingOverlay.classList.add('hidden');
+  }
+  if (!items.length) {
+    showToast(t(isFolder ? 'toast_no_supported_folder' : 'toast_no_supported_files'), true);
     return;
   }
 
+  if (isFolder) items.sort((a, b) => a.name.localeCompare(b.name));
+  const newKeys = new Set(items.map(vehicleKey));
+  state.vehicles = [...items, ...state.vehicles.filter((v) => !newKeys.has(vehicleKey(v)))];
   updateHeaderStatsText();
-  setActiveCategory(added[0].category);
-  showToast(t('toast_files_loaded', { count: added.length }));
-  if (added.length === 1) {
-    await selectVehicle(added[0]);
-  }
+  // A leftover filter must not hide what was just added
+  state.searchQuery = '';
+  els.vehicleSearch.value = '';
+  setActiveNation('ALL');
+  setActiveCategory(['tanks', 'aircrafts', 'helicopters', 'ships', 'community'].find((c) => items.some((i) => i.category === c)));
+  showToast(t(isFolder ? 'toast_browser_linked' : 'toast_files_loaded', { count: items.length }));
+  if (items.length === 1) await selectVehicle(items[0]);
+}
+
+function setActiveNation(nation) {
+  state.activeNation = nation;
+  els.nationFilters.querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c.dataset.nation === nation));
 }
 
 function setActiveCategory(cat) {
@@ -819,9 +790,7 @@ function renderCatalog() {
   const frag = document.createDocumentFragment();
   for (const v of filtered) {
     const div = document.createElement('div');
-    const isActive = state.currentVehicle?.file === v.file
-      && state.currentVehicle?.category === v.category
-      && (state.currentVehicle?.default_variant || '') === (v.default_variant || '');
+    const isActive = !!state.currentVehicle && vehicleKey(state.currentVehicle) === vehicleKey(v);
     div.className = 'vehicle-item' + (isActive ? ' active' : '');
     const fmtTag = v.format && v.format !== 'grp' ? v.format.toUpperCase() : v.nation;
     const subFile = v.default_variant || v.file;
@@ -851,6 +820,7 @@ function clearScene() {
   state.embeddedMaterials.clear();
   state.skelGroups = [];
   state.skelBaseMatrices = [];
+  state.skelSigns = [];
   state.rigNodes = { turret: [], gun: [], wheel: [] };
 }
 
@@ -865,15 +835,15 @@ function resetPoseValues() {
 }
 
 async function getBrowserArrayBuffer(vehicle) {
-  if (vehicle.fileObj) return await vehicle.fileObj.arrayBuffer();
+  if (vehicle.getFile) {
+    const f = await vehicle.getFile();
+    // .grp archives can be hundreds of MB: the parser reads just the parts it needs
+    return vehicle.format === 'grp' ? f : await f.arrayBuffer();
+  }
   if (vehicle.url) {
     const r = await fetch(vehicle.url);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     return await r.arrayBuffer();
-  }
-  if (vehicle.fileHandle) {
-    const f = await vehicle.fileHandle.getFile();
-    return await f.arrayBuffer();
   }
   if (vehicle.source === 'server' && vehicle.category === 'community') {
     const r = await fetch(`./api/community/${encodeURIComponent(vehicle.file)}`);
@@ -1012,6 +982,7 @@ async function parseStandard3DObject(arrayBuffer, filename, ext) {
 
 function mountParsedModel(vehicle, parsed, embMats, loadMs) {
   clearScene();
+  state.hiddenParts.clear();
   if (embMats) {
     for (const [k, m] of embMats.entries()) state.embeddedMaterials.set(k, m);
   }
@@ -1037,6 +1008,7 @@ function mountParsedModel(vehicle, parsed, embMats, loadMs) {
     if (p >= 0 && p < state.skelGroups.length && p !== i) state.skelGroups[p].add(state.skelGroups[i]);
     else skelContainer.add(state.skelGroups[i]);
   }
+  computeRigSigns();
 
   buildTexturedMaterials(state.paintId);
 
@@ -1121,16 +1093,17 @@ function mountParsedModel(vehicle, parsed, embMats, loadMs) {
   els.btnExport.disabled = false;
 }
 
+let loadTicket = 0;
+
 async function selectVehicle(vehicle, lod = 0, variant = '') {
+  const ticket = ++loadTicket; // a newer click wins over a slower, older one
+  const isStale = () => ticket !== loadTicket;
   const resolvedVariant = variant || vehicle.default_variant || '';
-  const isNew =
-    state.currentVehicle?.file !== vehicle.file ||
-    state.currentVehicle?.category !== vehicle.category ||
-    (state.currentVehicle?.default_variant || '') !== (vehicle.default_variant || '');
+  const isNew = !state.currentVehicle || vehicleKey(state.currentVehicle) !== vehicleKey(vehicle);
   state.currentVehicle = vehicle;
   state.currentLod = lod;
   state.currentVariant = resolvedVariant;
-  state.hiddenParts.clear();
+  els.btnExport.disabled = true;
   if (isNew) {
     resetPoseValues();
     state.paintId = 'auto';
@@ -1158,6 +1131,7 @@ async function selectVehicle(vehicle, lod = 0, variant = '') {
         throw new Error(err.error || `HTTP ${res.status}`);
       }
       const buf = await res.arrayBuffer();
+      if (isStale()) return;
       const view = new DataView(buf);
       const headerLen = view.getUint32(0, true);
       const header = JSON.parse(new TextDecoder('utf-8').decode(new Uint8Array(buf, 4, headerLen)));
@@ -1176,7 +1150,7 @@ async function selectVehicle(vehicle, lod = 0, variant = '') {
       const arrayBuffer = await getBrowserArrayBuffer(vehicle);
       let parsed, embMats = null;
       if (ext === 'grp') {
-        parsed = await parseDagorGrpBuffer(arrayBuffer, vehicle.file, variant, lod);
+        parsed = await parseDagorGrpBuffer(arrayBuffer, vehicle.file, resolvedVariant, lod);
       } else if (ext === 'primitives_processed' || ext === 'primitives' || ext === 'pkg') {
         parsed = parseWotPackageOrPrimitive(arrayBuffer, vehicle.file);
       } else if (ext === 'edm') {
@@ -1186,13 +1160,32 @@ async function selectVehicle(vehicle, lod = 0, variant = '') {
         parsed = res.model;
         embMats = res.embMats;
       }
+      if (isStale()) return;
+      if (ext === 'grp' && vehicle.default_variant) {
+        // Packed archives hold hundreds of unrelated vehicles: offer only variants of this one
+        const base = vehicle.default_variant;
+        parsed.variants = parsed.variants.filter((v) => v === base || v.startsWith(`${base}_dmg`) || v.startsWith(`${base}_xray`));
+      }
       mountParsedModel(vehicle, parsed, embMats, Math.round(performance.now() - t0));
     }
   } catch (err) {
+    if (isStale()) return;
     console.error(err);
+    // Never leave the previous model on screen (and exportable) under the new name
+    clearScene();
+    state.hiddenParts.clear();
+    state.currentVehicle = null;
+    state.currentHeader = null;
+    els.vpTitleBar.classList.add('hidden');
+    els.vpPaintBar.classList.add('hidden');
+    els.welcomeOverlay.classList.remove('hidden');
+    renderCatalog();
+    renderPartsList();
+    updateRigSummary();
+    updatePrintDimensions();
     showToast(t('toast_error', { msg: err.message }), true);
   } finally {
-    els.loadingOverlay.classList.add('hidden');
+    if (!isStale()) els.loadingOverlay.classList.add('hidden');
   }
 }
 
@@ -1245,11 +1238,11 @@ function updateRigSummary() {
   els.vpTurretDiv.classList.toggle('hidden', tCount === 0);
 }
 
-function getVisibleWorldBox() {
+function getVisibleWorldBox(precise = false) {
   vehicleRoot.updateMatrixWorld(true);
   const box = new THREE.Box3();
   for (const [name, entry] of state.partEntries.entries()) {
-    if (!state.hiddenParts.has(name)) box.expandByObject(entry.mesh);
+    if (!state.hiddenParts.has(name)) box.expandByObject(entry.mesh, precise);
   }
   return box;
 }
@@ -1373,7 +1366,7 @@ function toggleWeaponsVisibility() {
 }
 
 function updatePrintDimensions() {
-  const box = getVisibleWorldBox();
+  const box = getVisibleWorldBox(true); // same bounds as the exporter, also for a turned turret
   if (box.isEmpty()) {
     els.dimL.textContent = '— mm'; els.dimW.textContent = '— mm'; els.dimH.textContent = '— mm';
     els.printWarning.classList.add('hidden');
@@ -1397,17 +1390,19 @@ function updatePrintDimensions() {
 async function exportCurrentModel() {
   if (!state.currentVehicle || !state.currentHeader) return;
   els.btnExport.disabled = true;
-  const origLabel = els.btnExportLabel.textContent;
   els.btnExportLabel.textContent = t('export_working');
+  await new Promise((r) => setTimeout(r, 30)); // let the label paint before the heavy work
 
+  const usePose = els.chkApplyPose.checked && state.rigEnabled;
+  const savedPose = [state.rigEnabled, state.turretYawDeg, state.gunPitchDeg];
+  let poseChanged = false;
+  const fmt = state.exportFormat;
   try {
     let blob, filename;
-    const usePose = els.chkApplyPose.checked && state.rigEnabled;
 
     if (state.exportFormat === 'glb') {
       // Textured glTF 2.0 (.GLB) export directly from Three.js scene (with all real game textures & pose!)
-      const savedRig = state.rigEnabled;
-      if (!usePose) { state.rigEnabled = false; applyRigPose(); }
+      if (!usePose) { poseChanged = true; state.rigEnabled = false; applyRigPose(); }
       const exporter = new GLTFExporter();
       const glbBuffer = await new Promise((resolve, reject) => {
         exporter.parse(
@@ -1417,7 +1412,6 @@ async function exportCurrentModel() {
           { binary: true, onlyVisible: true }
         );
       });
-      if (!usePose) { state.rigEnabled = savedRig; applyRigPose(); }
       blob = new Blob([glbBuffer], { type: 'model/gltf-binary' });
       filename = `${state.currentHeader.name}.glb`;
     } else if (state.hasBackend && state.currentVehicle.source === 'server' && state.currentVehicle.format === 'grp') {
@@ -1455,11 +1449,13 @@ async function exportCurrentModel() {
       filename = m ? m[1] : `${state.currentHeader.name}.stl`;
     } else {
       // 100% Client-Side Export (works on GitHub Pages & for all Community/WoT/DCS models!)
-      const savedRig = state.rigEnabled;
-      if (!usePose) {
-        state.rigEnabled = false;
-        applyRigPose();
-      }
+      poseChanged = true;
+      if (!usePose) state.rigEnabled = false;
+      // Separate parts are laid out for printing, so a turned turret or raised gun would tilt them
+      if (fmt === 'kit_zip' || fmt === 'split_zip') state.turretYawDeg = 0;
+      if (fmt === 'kit_zip') state.gunPitchDeg = 0;
+      applyRigPose();
+      vehicleRoot.updateMatrixWorld(true);
       const res = exportSceneClientSide({
         modelName: state.currentHeader.name,
         partEntries: state.partEntries,
@@ -1474,10 +1470,6 @@ async function exportCurrentModel() {
         tiltBarrel45: els.chkTiltBarrel.checked,
         solidifyMm: els.chkSolidify.checked ? (parseFloat(els.solidifyMmInput.value) || 0.8) : 0.0,
       });
-      if (!usePose) {
-        state.rigEnabled = savedRig;
-        applyRigPose();
-      }
       blob = res.blob;
       filename = res.filename;
     }
@@ -1486,12 +1478,16 @@ async function exportCurrentModel() {
     const a = document.createElement('a');
     a.href = url; a.download = filename;
     document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 60000); // the browser may still be reading it
     showToast(t('toast_exported', { name: filename, size: (blob.size / (1024 * 1024)).toFixed(2) }));
   } catch (err) {
     showToast(t('toast_export_failed', { msg: err.message }), true);
   } finally {
-    els.btnExport.disabled = false;
+    if (poseChanged) {
+      [state.rigEnabled, state.turretYawDeg, state.gunPitchDeg] = savedPose;
+      applyRigPose();
+    }
+    els.btnExport.disabled = !state.currentHeader;
     updateExportButtonLabel();
   }
 }
@@ -1521,8 +1517,8 @@ els.btnPickBrowserFiles.addEventListener('click', () => els.fileImportInput.clic
 els.btnImportFile.addEventListener('click', () => els.fileImportInput.click());
 els.btnWelcomeImport.addEventListener('click', () => els.fileImportInput.click());
 
-els.fileImportInput.addEventListener('change', (e) => { importLocalFiles(e.target.files); e.target.value = ''; });
-els.dirImportInput.addEventListener('change', (e) => { importLocalFiles(e.target.files); e.target.value = ''; });
+els.fileImportInput.addEventListener('change', (e) => { const src = sourcesFromFileList(e.target.files); e.target.value = ''; importSources(async () => src); });
+els.dirImportInput.addEventListener('change', (e) => { const src = sourcesFromFileList(e.target.files); e.target.value = ''; importSources(async () => src); });
 
 // Community Modal
 const openCommunityModal = () => els.communityModal.classList.remove('hidden');
@@ -1538,6 +1534,7 @@ els.btnModalImportDir.addEventListener('click', () => { closeCommunityModal(); p
 let dragDepth = 0;
 window.addEventListener('dragenter', (e) => {
   e.preventDefault();
+  if (!e.dataTransfer?.types?.includes('Files')) return;
   dragDepth++;
   els.dropOverlay.classList.remove('hidden');
 });
@@ -1551,7 +1548,10 @@ window.addEventListener('drop', (e) => {
   e.preventDefault();
   dragDepth = 0;
   els.dropOverlay.classList.add('hidden');
-  if (e.dataTransfer?.files?.length) importLocalFiles(e.dataTransfer.files);
+  if (e.dataTransfer?.files?.length) {
+    const pending = sourcesFromDrop(e.dataTransfer); // must start inside the event
+    importSources(() => pending);
+  }
 });
 
 // Category & Nation filters
@@ -1563,8 +1563,7 @@ els.vehicleSearch.addEventListener('input', () => { state.searchQuery = els.vehi
 els.nationFilters.addEventListener('click', (e) => {
   const btn = e.target.closest('.chip');
   if (!btn) return;
-  state.activeNation = btn.dataset.nation;
-  els.nationFilters.querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c === btn));
+  setActiveNation(btn.dataset.nation);
   renderCatalog();
 });
 

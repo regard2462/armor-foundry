@@ -1,5 +1,5 @@
 """
-Real 3D Physical Track-Link Assembler using War Thunder's phys_tracks.grp assets.
+Real 3D Physical Track-Link Assembler using the game's phys_tracks.grp assets.
 Extracts real 3D track-link meshes (grousers, guide horns, pins, rubber pads)
 from content/base/res/phys_tracks.grp and wraps them around each tank's exact
 track_l / track_r 3D loop curve for ultra-detailed viewing & 3D printing!

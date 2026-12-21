@@ -769,7 +769,10 @@ def api_vehicle_export(category: str, filename: str):
     try:
         mdl, _ = get_parsed_model(full, variant, lod)
         if use_phys_tracks and game_root:
-            desc_mats = get_desc_index(game_root).get_model_materials(mdl.name)
+            try:
+                desc_mats = get_desc_index(game_root).get_model_materials(mdl.name)
+            except Exception:
+                desc_mats = None
             mdl, _, _ = _apply_phys_tracks_if_requested(game_root, os.path.basename(full), mdl, desc_mats, True)
         data, stats = export_model(
             mdl,

@@ -24,6 +24,13 @@
 - **Articulated Skeleton Rig (Toggleable):** Rotate turrets (`-180°` to `+180°`), elevate guns (`-15°` to `+45°`), and spin road wheels manually or animated.
 - **3D-Print Export Studio:** Binary `.STL`, `.OBJ`, or **Split Turret & Hull (`.ZIP`)** with scale presets (`1:35`–`1:700`), custom mm length, Z-up orientation, Z=0 build-plate grounding, posed export, and 250×250 mm print-bed preview.
 
+## Loading Your Own Game Files
+
+1. Open the app and select your game folder, or drop the folder (or single `.grp` files from `content/base/res/tanks`) onto the page.
+2. Browsers refuse folders inside `C:\Program Files`. If your game is installed there, use drag & drop or copy the `.grp` files somewhere else first.
+3. Pick a vehicle, set the scale and export. Aircraft and helicopters packed in `air.grp` / `heliaircrafts.grp` are listed individually.
+4. Community models work too: unpack the `.zip` and drop its folder onto the page. The models belong to their authors, so check their terms before sharing prints or files.
+
 ## Hosting on GitHub Pages (No Download for Users!)
 
 1. Create a new GitHub repository (e.g. `armor-foundry`) and push this folder:
@@ -46,6 +53,15 @@ python app.py
 ```
 
 Models load with the open-source `pyooz` and `zstandard` decoders. Original HQ textures additionally need `daKernel-dev.dll` in `lib/` (see `lib/README.txt`); without it, paint presets are used. Or double-click `start.bat` on Windows and open `http://127.0.0.1:5178`.
+
+## Tests
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest tests
+```
+
+The tests build small synthetic `.grp` archives; no game files are needed.
 
 ## License
 

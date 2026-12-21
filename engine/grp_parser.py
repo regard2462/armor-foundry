@@ -141,7 +141,8 @@ class DaKernel:
                 max_orig_size = struct.unpack_from("<I", src, 0)[0]
                 src = src[4:]
         if _zstd is not None:
-            return _zstd.ZstdDecompressor().decompress(bytes(src), max_output_size=int(max_orig_size))
+            # Streaming API: frames without a stored content size decode correctly too
+            return _zstd.ZstdDecompressor().decompressobj().decompress(bytes(src))
         cls._ensure_loaded()
         dst = ctypes.create_string_buffer(max_orig_size)
         res = cls._zstd_decompress(dst, max_orig_size, src, len(src))
@@ -234,20 +235,25 @@ class BinReader:
 
 
 def decompress_dagor_block(reader: BinReader) -> BinReader:
-    c_sz = reader.u24()
-    c_method = reader.u8()
-    c_data = reader.read(c_sz)
+    # Dagor tagged block: 30-bit size, compression tag in the top two bits
+    head = reader.u32()
+    c_sz = head & 0x3FFFFFFF
+    c_tag = head >> 30
+    # Older archives keep a 24-bit size and use the whole top byte as the method
+    legacy = head >> 24
+    if legacy in (0x20, 0x60) and c_sz > reader.size - reader.pos:
+        c_data = reader.read(head & 0xFFFFFF)
+        return BinReader(zlib.decompress(c_data) if legacy == 0x60 else lzma.decompress(c_data))
 
-    if c_method == 0x80:
+    if c_sz > reader.size - reader.pos:
+        raise ValueError(f"Damaged archive: block of {c_sz} bytes exceeds the resource")
+    c_data = reader.read(c_sz)
+    if c_tag == 2:
         raw = DaKernel.oodle_decompress(c_data)
-    elif c_method == 0x40:
+    elif c_tag == 1:
         raw = DaKernel.zstd_decompress(c_data)
-    elif c_method == 0x60:
-        raw = zlib.decompress(c_data)
-    elif c_method == 0x20:
-        raw = lzma.decompress(c_data)
     else:
-        raise ValueError(f"Unsupported compression method: 0x{c_method:02x}")
+        raise ValueError(f"Unsupported compression tag: {c_tag}")
     return BinReader(raw)
 
 
@@ -272,8 +278,15 @@ class GeomNodeTree:
 
     def _parse(self, bfile: BinReader):
         _sz_flags = bfile.u32()
-        block = BinReader(bfile.read())
-        node_cnt = block.u32()
+        node_cnt = struct.unpack_from("<I", bfile.data, bfile.pos)[0]
+        if node_cnt & 0x80000000:
+            # Newer archives compress the node table: restore the plain layout
+            bfile.seek(4, 1)
+            node_cnt &= 0x7FFFFFFF
+            block = BinReader(struct.pack("<I", node_cnt) + bytes(decompress_dagor_block(bfile).data))
+        else:
+            block = BinReader(bfile.read())
+        block.seek(4, 0)
 
         for i in range(node_cnt):
             nb = block.read_block(160)
@@ -377,11 +390,19 @@ def classify_rig_nodes(skeleton: Optional[GeomNodeTree]) -> Dict[str, List[int]]
             parent_name = skeleton.nodes[n.parent_idx].name.lower() if 0 <= n.parent_idx < len(skeleton.nodes) else ""
             if not WHEEL_NODE_RE.match(parent_name):
                 res["wheel"].append(n.idx)
-    if not res["turret"]:
-        for n in skeleton.nodes:
-            low = n.name.lower()
-            if TURRET_FALLBACK_RE.match(low) and not _has_ancestor_match(n.idx, TURRET_FALLBACK_RE):
-                res["turret"].append(n.idx)
+    no_bone_turret = not res["turret"]
+    gun_parents: Set[int] = set()
+    for g in res["gun"]:
+        cur, steps = skeleton.nodes[g].parent_idx, 0
+        while cur >= 0 and steps < 64:
+            gun_parents.add(cur)
+            cur, steps = skeleton.nodes[cur].parent_idx, steps + 1
+    for n in skeleton.nodes:
+        # Some models call the main turret "turret_01" and only the small ones "bone_turret_02"
+        if not TURRET_FALLBACK_RE.match(n.name.lower()) or not (no_bone_turret or n.idx in gun_parents):
+            continue
+        if not _has_ancestor_match(n.idx, TURRET_FALLBACK_RE) and not _has_ancestor_match(n.idx, TURRET_NODE_RE):
+            res["turret"].append(n.idx)
     return res
 
 
@@ -399,10 +420,6 @@ def compute_posed_world_matrices(
     gun_set = set(rig["gun"])
     wheel_set = set(rig["wheel"])
 
-    r_turret = _rot_y(turret_yaw_deg) if abs(turret_yaw_deg) > 1e-5 else None
-    r_gun = _rot_z(gun_pitch_deg) if abs(gun_pitch_deg) > 1e-5 else None
-    r_wheel = _rot_z(-wheel_spin_deg) if abs(wheel_spin_deg) > 1e-5 else None
-
     world: List[Optional[np.ndarray]] = [None] * len(skeleton.nodes)
 
     def get_world(idx: int) -> np.ndarray:
@@ -410,15 +427,15 @@ def compute_posed_world_matrices(
             return world[idx]
         node = skeleton.nodes[idx]
         local = node.tm
-        if idx in turret_set and r_turret is not None:
-            rot = _rot_y(-turret_yaw_deg) if np.linalg.det(local[:3, :3]) < 0 else r_turret
-            local = local @ rot
-        if idx in gun_set and r_gun is not None:
-            rot = _rot_z(-gun_pitch_deg) if np.linalg.det(local[:3, :3]) < 0 else r_gun
-            local = local @ rot
-        if idx in wheel_set and r_wheel is not None:
-            rot = _rot_z(wheel_spin_deg) if np.linalg.det(local[:3, :3]) < 0 else r_wheel
-            local = local @ rot
+        # Skeletons are mirrored, sometimes in the root and sometimes in the turret itself,
+        # so the direction follows from the bind pose in model space, not from the local matrix
+        sign = -1.0 if np.linalg.det(node.wtm[:3, :3]) < 0 else 1.0
+        if idx in turret_set and abs(turret_yaw_deg) > 1e-5:
+            local = local @ _rot_y(turret_yaw_deg * sign)
+        if idx in gun_set and abs(gun_pitch_deg) > 1e-5:
+            local = local @ _rot_z(gun_pitch_deg)  # from X (forward) to Y (up), mirrored or not
+        if idx in wheel_set and abs(wheel_spin_deg) > 1e-5:
+            local = local @ _rot_z(-wheel_spin_deg * sign * (-1.0 if node.wtm[2, 2] < 0 else 1.0))
 
         if node.parent_idx < 0:
             w = local
@@ -519,6 +536,60 @@ VERTEX_LAYOUT: Dict[Tuple[int, int], Tuple[int, bool, int, str]] = {
 }
 
 
+VDATA_I16 = 0x20
+VDATA_I32 = 0x40
+VDATA_PACKED_IB = 0x200
+
+# Vertex channel types (VSDT_* >> 16) -> byte size
+CHANNEL_SIZE = {
+    0: 4, 1: 8, 2: 12, 3: 16, 4: 4, 5: 4, 6: 4, 7: 8, 9: 4, 10: 8, 11: 4, 12: 8,
+    13: 4, 14: 4, 15: 4, 16: 8, 21: 4, 22: 8, 23: 12, 24: 16,
+}
+# Channel types usable as position / texture coordinate -> (numpy type, divisor)
+POS_TYPES = {
+    2: ("<f4", 1.0), 3: ("<f4", 1.0), 7: ("<i2", 1.0), 10: ("<i2", 32767.0),
+    12: ("<u2", 65535.0), 16: ("<f2", 1.0),
+}
+UV_TYPES = {1: ("<f4", 1.0), 2: ("<f4", 1.0), 6: ("<i2", 4096.0), 9: ("<i2", 4096.0), 15: ("<f2", 1.0)}
+MAX_COORD = 1e5
+USAGE_POS = 0
+USAGE_TC = 3
+
+
+def parse_vertex_decl(data: bytes, ofs: int, cnt: int, stride: int) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Read the vertex declaration stored next to the vertex data.
+    Returns (pos_ofs, pos_type, uv_ofs, uv_type), uv_ofs = -1 without UVs,
+    or None when the declaration is absent or does not describe this stride.
+    """
+    if not 0 < cnt <= 32 or ofs + cnt * 12 > len(data):
+        return None
+    pos = None
+    uv = (-1, 0)
+    cur = 0
+    for i in range(cnt):
+        ch_type, usage, usage_idx, stream = struct.unpack_from("<iihH", data, ofs + i * 12)
+        if stream != 0:
+            continue
+        kind = ch_type >> 16
+        if (ch_type & 0xFFFF) or kind not in CHANNEL_SIZE:
+            return None
+        if usage == USAGE_POS and usage_idx == 0 and pos is None:
+            pos = (cur, kind)
+        elif usage == USAGE_TC and usage_idx == 0 and uv[0] < 0 and kind in UV_TYPES:
+            uv = (cur, kind)
+        cur += CHANNEL_SIZE[kind]
+    if cur != stride or pos is None or pos[1] not in POS_TYPES:
+        return None
+    return pos[0], pos[1], uv[0], uv[1]
+
+
+def read_channel(v_bytes: bytes, cnt: int, stride: int, ofs: int, comps: int, spec: Tuple[str, float]) -> np.ndarray:
+    fmt, div = spec
+    dt = np.dtype({"names": ["c"], "formats": [(fmt, (comps,))], "offsets": [ofs], "itemsize": stride})
+    return np.frombuffer(v_bytes, dtype=dt, count=cnt)["c"].astype(np.float32) / np.float32(div)
+
+
 def decode_packed_indices(data: bytes) -> np.ndarray:
     """Decode Dagor meshopt-style LEB128 delta-coded triangle index buffer."""
     size = len(data)
@@ -572,22 +643,91 @@ class GlobalVertexDataHeader:
     i_packed_sz: int
     i_sz: int
     flags: int
-    bf_14: int
-    i_cnt: int
-    storage_format: int
+    storage_format: int    # number of vertex channels (+10 skinned, +20 skinned without rigid data)
+    decl: Optional[Tuple[int, int, int, int]] = None
 
     @property
     def vertex_block_sz(self) -> int:
         return self.v_cnt * self.v_stride
 
     @property
+    def packed(self) -> bool:
+        return bool(self.flags & VDATA_PACKED_IB) and self.i_sz > 0
+
+    @property
+    def index_sz(self) -> int:
+        """Bytes per index in an uncompressed index buffer."""
+        if self.flags & VDATA_I32 or (self.v_cnt > 65536 and not self.flags & VDATA_I16):
+            return 4
+        return 2
+
+    @property
     def full_sz(self) -> int:
-        return self.vertex_block_sz + (self.i_sz if self.i_packed_sz == 0 else self.i_packed_sz)
+        return self.vertex_block_sz + (self.i_packed_sz if self.packed else self.i_sz)
+
+
+def _read_lzma_vdata(r: BinReader, hdr_size: int, flag: int) -> "MatVData":
+    """
+    Models exported up to about 2016: LZMA stream without a stored length.
+    Its size follows from the header; the reader is left at the end of the stream.
+    """
+    src = r.data[r.pos :]
+    prop = src[0]
+    lzma_filter = {
+        "id": lzma.FILTER_LZMA1, "lc": prop % 9, "lp": prop // 9 % 5, "pb": prop // 45,
+        "dict_size": max(4096, struct.unpack_from("<I", src, 1)[0]),
+    }
+
+    def decoder():
+        return lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[lzma_filter])
+
+    try:
+        head = MatVData(BinReader(decoder().decompress(src[5:], hdr_size)), flag=flag, hdr_size=hdr_size)
+        size = head.vd_start_ofs + sum(gv.full_sz for gv in head.gv_headers)
+
+        # Python does not report where the stream ended, so find the piece that completes the output ...
+        step = 65536
+        dec, done, last = decoder(), 0, 5
+        while done < size:
+            if last >= len(src):
+                raise ValueError("Damaged archive: LZMA vertex data is too short")
+            done += len(dec.decompress(src[last : last + step], size - done))
+            while done < size and not dec.needs_input:
+                done += len(dec.decompress(b"", size - done))
+            last += step
+        last -= step
+        # ... and decode that piece byte by byte
+        dec = decoder()
+        raw = bytearray(dec.decompress(src[5:last])) if last > 5 else bytearray()
+        end = last
+        while len(raw) < size and end < len(src):
+            raw += dec.decompress(src[end : end + 1])
+            end += 1
+    except lzma.LZMAError as e:
+        raise ValueError(f"Damaged archive: {e}") from e
+    r.seek(end, 1)
+    return MatVData(BinReader(bytes(raw)), flag=flag, hdr_size=hdr_size)
+
+
+def read_mat_vdata(r: BinReader, hdr_field: int, flag: int) -> "MatVData":
+    """Read a MatVData block. Blocks below 2 KB are stored uncompressed by the exporter."""
+    if hdr_field & 0xE0000000 == 0xC0000000:
+        return MatVData(decompress_dagor_block(r), flag=flag, hdr_size=hdr_field & 0x1FFFFFFF)
+    if hdr_field >> 30 == 1:
+        return _read_lzma_vdata(r, hdr_field & 0x3FFFFFFF, flag)
+    if hdr_field & 0x80000000:
+        raise ValueError("Unsupported old model format (zlib vertex data)")
+    start = r.tell()
+    mvd = MatVData(BinReader(r.data[start:]), flag=flag, hdr_size=hdr_field)
+    size = mvd.vd_start_ofs if mvd.gv_headers else hdr_field
+    r.seek(start + size + sum(gv.full_sz for gv in mvd.gv_headers), 0)
+    return mvd
 
 
 class MatVData:
-    def __init__(self, reader: BinReader, flag: int = MVD_NORMAL):
+    def __init__(self, reader: BinReader, flag: int = MVD_NORMAL, hdr_size: int = 0):
         self.reader = reader
+        self.hdr_size = hdr_size
         self.flag = flag
         self.gv_headers: List[GlobalVertexDataHeader] = []
         self.vd_start_ofs: int = 0
@@ -611,10 +751,11 @@ class MatVData:
             v_stride = b.u8()
             i_packed_sz = b.u24()
             i_sz = b.u32()
-            flags = b.u16()
-            bf_14 = b.u16()
-            i_cnt = b.u32()
-            storage_format = b.u32() + self.flag * 10
+            i_packed_sz |= (i_sz >> 28) << 24
+            i_sz &= 0x0FFFFFFF
+            flags = b.u32()
+            decl_ofs = b.u32()
+            decl_cnt = b.u32()
             self.gv_headers.append(
                 GlobalVertexDataHeader(
                     idx=i,
@@ -623,12 +764,12 @@ class MatVData:
                     i_packed_sz=i_packed_sz,
                     i_sz=i_sz,
                     flags=flags,
-                    bf_14=bf_14,
-                    i_cnt=i_cnt,
-                    storage_format=storage_format,
+                    storage_format=decl_cnt + self.flag * 10,
+                    decl=parse_vertex_decl(r.data, decl_ofs, decl_cnt, v_stride),
                 )
             )
-        self.vd_start_ofs = gvd_ofs + gvd_cnt * 0x20
+        # The buffers follow the header, which may hold more than the buffer table
+        self.vd_start_ofs = max(self.hdr_size, gvd_ofs + gvd_cnt * 0x20)
 
     def get_vertex_data(self, idx: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Returns (verts_Nx3_f32, uvs_Nx2_f32, faces_Mx3_u32)."""
@@ -645,6 +786,18 @@ class MatVData:
         i_bytes = self.reader.data[ofs + v_sz : ofs + gv.full_sz]
 
         key = (gv.storage_format, gv.v_stride)
+        if gv.decl is not None and gv.v_cnt > 0:
+            # The file says exactly where everything is: no guessing needed
+            p_ofs, p_type, u_ofs, u_type = gv.decl
+            verts = read_channel(v_bytes, gv.v_cnt, gv.v_stride, p_ofs, 3, POS_TYPES[p_type])
+            if u_ofs >= 0:
+                uvs = read_channel(v_bytes, gv.v_cnt, gv.v_stride, u_ofs, 2, UV_TYPES[u_type])
+            else:
+                uvs = np.zeros((gv.v_cnt, 2), dtype=np.float32)
+            res = (verts, uvs, self._decode_faces(gv, i_bytes))
+            self._cache[idx] = res
+            return res
+
         if key in VERTEX_LAYOUT:
             pos_ofs, is_short, uv_ofs, uv_kind = VERTEX_LAYOUT[key]
         else:
@@ -716,20 +869,21 @@ class MatVData:
             else:
                 uvs = np.zeros((gv.v_cnt, 2), dtype=np.float32)
 
-        if gv.i_packed_sz == 0:
-            face_cnt = gv.i_sz // 6
-            if face_cnt > 0:
-                idx_arr = np.frombuffer(i_bytes, dtype="<u2", count=face_cnt * 3).reshape(-1, 3)
-                faces = idx_arr.astype(np.uint32)
-            else:
-                faces = np.zeros((0, 3), dtype=np.uint32)
-        else:
-            encoded_sz = max(0, gv.i_packed_sz - 5)
-            faces = decode_packed_indices(i_bytes[1 : 1 + encoded_sz])
+        faces = self._decode_faces(gv, i_bytes)
 
         self._raw_i16_cache[idx] = (raw_i16, key, pos_ofs, is_short, uv_ofs, uv_kind)
         self._cache[idx] = (verts, uvs, faces)
         return verts, uvs, faces
+
+    @staticmethod
+    def _decode_faces(gv: GlobalVertexDataHeader, i_bytes: bytes) -> np.ndarray:
+        if gv.packed:
+            return decode_packed_indices(i_bytes[1 : max(1, gv.i_packed_sz - 4)])
+        face_cnt = gv.i_sz // (gv.index_sz * 3)
+        if face_cnt == 0:
+            return np.zeros((0, 3), dtype=np.uint32)
+        fmt = "<u4" if gv.index_sz == 4 else "<u2"
+        return np.frombuffer(i_bytes, dtype=fmt, count=face_cnt * 3).reshape(-1, 3).astype(np.uint32)
 
     def extract_elem_verts_uvs(self, idx: int, used_v: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -864,26 +1018,29 @@ class DynModelParser:
         self._parse(BinReader(data))
 
     def _parse(self, r: BinReader):
-        _lod_hdr_info = r.u32()
+        lod_hdr_sz = r.u32()
         tex_cnt = r.u32()
         mat_cnt = r.u32()
         vdata_num = r.u32()
         num = r.u32()
-        mvd_hdr_sz = num & 0x3FFFFFFF
-        self.mvd_hdr_flag = num != mvd_hdr_sz
+        self.mvd_hdr_flag = bool(num & 0xC0000000)
 
         if not (tex_cnt == 0xFFFFFFFF and mat_cnt == 0xFFFFFFFF):
             tex_map_sz = r.u32()
             r.seek(tex_map_sz, 1)
 
-        if vdata_num == 0:
-            r.seek(0x20, 1)
-        elif not self.mvd_hdr_flag:
-            r.seek(0x10, 1)
-        else:
-            mvd_bin = decompress_dagor_block(r)
-            self.mvd = MatVData(mvd_bin, flag=MVD_NORMAL)
+        mvd = read_mat_vdata(r, num, MVD_NORMAL)
+        if vdata_num:
+            self.mvd = mvd
 
+        if num >> 30 == 1:
+            # The LZMA encoder leaves a few flush bytes behind. The LOD table starts with its own
+            # offset and count, so its position can be verified.
+            for p in range(max(0, r.pos - 8), min(r.pos + 16, r.size - 8)):
+                table_ofs, n = struct.unpack_from("<II", r.data, p)
+                if 0 < n <= 32 and table_ofs + n * 16 == lod_hdr_sz:
+                    r.seek(p)
+                    break
         block_sz = r.u32()
         md = r.read_block(block_sz - 4)
         self.lod_count = md.u32()
@@ -933,7 +1090,7 @@ class DynModelParser:
         # LODs
         for lod_idx in range(self.lod_count):
             ofs = r.tell()
-            _hdr_sz = r.u32()
+            rigid_ofs = r.u32()
             rigid_cnt = r.u32()
             r.seek(8, 1)
             _skin_ofs = r.u32()
@@ -941,42 +1098,57 @@ class DynModelParser:
             r.seek(8, 1)
 
             rigids = []
+            mesh_sizes = []
+            r.seek(ofs + rigid_ofs)
             for _ in range(rigid_cnt):
-                rb = r.read_block(0x20)
-                _ptr = rb.u64()
-                _sph = rb.unpack("<ffff")
-                node_id = rb.u32()
-                _resv = rb.u32()
-                rigids.append(node_id)
+                if rigid_ofs == 0x20:
+                    size, _x, _y, _z, _rad, node_id, _resv = r.unpack("<Q4fII")
+                    sizes = [size]
+                else:
+                    # Older models (until about 2019) list the meshes in a table of their own
+                    tab_ofs, tab_cnt, _p, _x, _y, _z, _rad, node_id, _resv = r.unpack("<IIQ4fII")
+                    sizes = [struct.unpack_from("<Q", r.data, ofs + tab_ofs + 16 * k)[0] for k in range(tab_cnt)]
+                for size in sizes:
+                    rigids.append(node_id)
+                    mesh_sizes.append(size & 0x3FFFFFFF)  # the top bits are flags
 
-            r.seek(self.occ[lod_idx][0] - (r.tell() - ofs), 1)
-            shader_meshes = [parse_shader_mesh(r) for _ in range(rigid_cnt)]
+            r.seek(ofs + self.occ[lod_idx][0])
+            shader_meshes = [parse_shader_mesh(r.read_block(sz)) for sz in mesh_sizes]
             self.lods.append({"rigids": rigids, "skin_cnt": skin_cnt, "shader_meshes": shader_meshes})
 
         # Optional SkinnedMeshResource (tracks, flexible cables, antennas, mudguards)
-        if r.tell() + 4 < r.size:
+        if any(lod["skin_cnt"] for lod in self.lods) and r.tell() + 8 < r.size:
             cnt = r.u32()
-            if cnt == 1:
+            if cnt >= 1:
                 sm_block = r.read_block(r.u32())
                 self._parse_skinned_mesh(sm_block)
 
     def _parse_skinned_mesh(self, r: BinReader):
-        _ptr = r.u64()
-        _tex_cnt = r.u32()
+        # One entry per supported bone limit; the first one is what the game uses on PC
+        _max_bones = r.u32()
+        data_ofs = r.u32()
+        r.seek(data_ofs, 1)
+        _tex_cnt = r.u32()  # textures are shared with the rigid meshes, no name table here
         _mat_cnt = r.u32()
         _vd_cnt = r.u32()
-        _flags = r.u32()
+        hdr_field = r.u32()
 
-        mvd_bin = decompress_dagor_block(r)
         flag = MVD_SKINNED if self.mvd_hdr_flag else MVD_SKINNED_FLAG
-        self.skinned_mvd = MatVData(mvd_bin, flag=flag)
+        self.skinned_mvd = read_mat_vdata(r, hdr_field, flag)
 
         rest = r.read()
         if not rest:
             return
-        try:
-            skins_raw = zlib.decompress(rest)
-        except Exception:
+        skins_raw = None
+        # Up to a few flush bytes of an LZMA stream may come first
+        for p in range(17 if hdr_field >> 30 == 1 else 1):
+            if rest[p : p + 1] == b"\x78":
+                try:
+                    skins_raw = zlib.decompressobj().decompress(rest[p:])
+                    break
+                except zlib.error:
+                    continue
+        if skins_raw is None:
             return
         skins = BinReader(skins_raw)
 
@@ -1027,6 +1199,10 @@ class DynModelParser:
                 & (sub_faces[:, 2] < max_v)
             )
             sub_faces = sub_faces[valid_mask]
+            # Some community models contain broken vertices (NaN or astronomically far away)
+            usable = (np.abs(verts) < MAX_COORD).all(axis=1)
+            if not usable.all():
+                sub_faces = sub_faces[usable[sub_faces].all(axis=1)]
             if len(sub_faces) == 0:
                 continue
 
@@ -1172,6 +1348,15 @@ class DynModelParser:
                         )
                     )
 
+        # Part names are the key for hiding and exporting parts, so they must be unique
+        seen_names: Set[str] = set()
+        for p in parts:
+            base, n = p.name, 2
+            while p.name in seen_names:
+                p.name = f"{base}~{n}"
+                n += 1
+            seen_names.add(p.name)
+
         # Compute bind-pose bounding box
         bmin = np.array([np.inf, np.inf, np.inf], dtype=np.float32)
         bmax = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float32)
@@ -1209,6 +1394,10 @@ def transform_vertices(verts: np.ndarray, wtm: np.ndarray) -> np.ndarray:
 # GRP2 Archive Reader
 # =============================================================================
 
+# GRP3 only stores the reference table differently, which is not needed here
+GRP_MAGICS = (b"GRP2", b"GRP3")
+
+
 @dataclass
 class GrpEntry:
     name: str
@@ -1230,7 +1419,7 @@ class GrpArchive:
     def _parse_header(self):
         r = BinReader(self.data)
         magic = r.read(4)
-        if magic != b"GRP2":
+        if magic not in GRP_MAGICS:
             raise ValueError(f"Not a GRP2 file: {magic!r}")
         _rest_sz = r.u32()
         _full_sz = r.u32()
@@ -1247,14 +1436,16 @@ class GrpArchive:
         r.seek(name_tbl_ofs, 0)
         name_offsets = [r.u32() for _ in range(name_cnt)]
         for nofs in name_offsets:
-            names.append(r.read_cstr_at(nofs))
+            names.append(r.read_cstr_at(nofs) if nofs < len(self.data) else "")
 
         raw_entries = []
         r.seek(res_tbl_ofs, 0)
         for _ in range(res_cnt):
             class_id = r.u32()
             offset = r.u32()
-            res_id = r.u32()
+            res_id = r.u32() & 0xFFFF  # upper half is reserved
+            if offset == 0:
+                continue  # listed, but stored in another pack
             name = names[res_id] if res_id < len(names) else f"res_{res_id}"
             raw_entries.append((name, class_id, offset, res_id))
 
@@ -1286,7 +1477,7 @@ class GrpArchive:
         file_sz = os.path.getsize(filepath)
         with open(filepath, "rb") as f:
             head = f.read(48)
-            if len(head) < 40 or head[:4] != b"GRP2":
+            if len(head) < 40 or head[:4] not in GRP_MAGICS:
                 return []
             name_tbl_ofs, name_cnt = struct.unpack_from("<II", head, 16)
             res_tbl_ofs, res_cnt = struct.unpack_from("<II", head, 32)
@@ -1298,15 +1489,19 @@ class GrpArchive:
             min_data_ofs = file_sz
             for i in range(res_cnt):
                 cid, ofs, rid = struct.unpack_from("<III", res_raw, i * 12)
+                rid &= 0xFFFF
+                if ofs == 0:
+                    continue
                 raw_entries.append((cid, ofs, rid))
-                if ofs > 0 and ofs < min_data_ofs:
+                if ofs < min_data_ofs:
                     min_data_ofs = ofs
 
             f.seek(name_tbl_ofs)
             name_ofs_raw = f.read(name_cnt * 4)
             name_offsets = struct.unpack(f"<{name_cnt}I", name_ofs_raw) if name_cnt else ()
-            str_start = min(name_offsets) if name_offsets else 0
-            str_end = min(file_sz, max(min_data_ofs, (max(name_offsets) + 256) if name_offsets else 0))
+            valid_ofs = [o for o in name_offsets if o < file_sz]
+            str_start = min(valid_ofs) if valid_ofs else 0
+            str_end = min(file_sz, max(min_data_ofs, (max(valid_ofs) + 256) if valid_ofs else 0))
             f.seek(str_start)
             str_buf = f.read(max(0, str_end - str_start))
 
@@ -1355,8 +1550,17 @@ class GrpArchive:
                 target = dyn_entries[0]
 
         skeleton = None
-        skel_entry = self.by_name.get(f"{target.name}_skeleton")
-        if skel_entry and skel_entry.class_id == CLASS_GEOM_NODE_TREE:
+        # Damaged/x-ray variants may share the skeleton of the intact model
+        base_name = re.sub(r"_(dmg|xray)$", "", target.name)
+        skel_entry = next(
+            (
+                e
+                for e in (self.by_name.get(f"{target.name}_skeleton"), self.by_name.get(f"{base_name}_skeleton"))
+                if e is not None and e.class_id == CLASS_GEOM_NODE_TREE
+            ),
+            None,
+        )
+        if skel_entry:
             skel_bytes = self.data[skel_entry.offset : skel_entry.offset + skel_entry.size]
             skeleton = GeomNodeTree(skel_bytes)
 
